@@ -3,6 +3,7 @@ export interface PlayerSlot {
   userId: string;
   isLaundry: boolean;
   isEquipment: boolean;
+  isReserve: boolean;
 }
 
 export interface TemplateState {
@@ -13,6 +14,7 @@ export interface TemplateState {
   slots: (PlayerSlot | null)[]; // 24 slots (index 0-23)
   waitingList: PlayerSlot[];
   registrationOpen: boolean;
+  firstApprovalDone: boolean;
 }
 
 export interface AdminEntry {
@@ -47,10 +49,15 @@ export type AdminCommand =
   | { type: 'remove_self' }
   | { type: 'set_equipment'; name: string }
   | { type: 'set_laundry'; name: string }
+  | { type: 'set_reserve'; name: string }
   | { type: 'set_warmup_time'; time: string }
   | { type: 'set_start_time'; time: string }
+  | { type: 'set_commitment_time'; time: string }
   | { type: 'show_template' }
   | { type: 'add_admin'; name: string; jid: string }
   | { type: 'remove_admin'; jid: string }
-  | { type: 'remove_player'; name?: string; role?: 'equipment' | 'laundry' }
-  | { type: 'override_template'; rawText: string };
+  | { type: 'remove_player'; name?: string; role?: 'equipment' | 'laundry' | 'reserve' }
+  | { type: 'override_template'; rawText: string }
+  | { type: 'approve' }
+  | { type: 'approve_with_override'; rawText: string }
+  | { type: 'reset_list' };

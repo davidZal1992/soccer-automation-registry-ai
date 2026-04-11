@@ -19,6 +19,7 @@ export function renderTemplate(state: TemplateState): string {
       let label = slot.name;
       if (slot.isEquipment) label += ' (ציוד)';
       if (slot.isLaundry) label += ' (כביסה)';
+      if (slot.isReserve) label += ' (מילואים)';
       lines.push(`${num}. ${label}`);
     } else {
       lines.push(`${num}. ___`);

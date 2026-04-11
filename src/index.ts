@@ -12,6 +12,7 @@ import { useJsonAuthState } from './auth/authState.js';
 import { handleCredsUpdate } from './handlers/credentials.js';
 import { handleMessagesUpsert, handleMessagesDelete, handleMessagesUpdate } from './handlers/message.js';
 import { setupScheduler } from './bot/scheduler.js';
+import { bulkUpdateFromParticipants } from './bot/registry.js';
 
 let currentSock: WASocket | null = null;
 let schedulerSetup = false;
@@ -76,6 +77,19 @@ async function startSocket(): Promise<void> {
       logger.info('Connected to WhatsApp');
 
       logger.info({ botJid: sock.user?.id, botLid: (sock.user as any)?.lid }, 'Bot identity');
+
+      // Populate player registry from group participants
+      try {
+        const [g1Meta, g2Meta] = await Promise.all([
+          sock.groupMetadata(config.groupJids.managers),
+          sock.groupMetadata(config.groupJids.players),
+        ]);
+        const allParticipants = [...g1Meta.participants, ...g2Meta.participants];
+        await bulkUpdateFromParticipants(allParticipants);
+        logger.info({ count: allParticipants.length }, 'Populated player registry from group participants');
+      } catch (err) {
+        logger.error({ err }, 'Failed to fetch group participants for registry (non-fatal)');
+      }
 
       if (!schedulerSetup) {
         schedulerSetup = true;

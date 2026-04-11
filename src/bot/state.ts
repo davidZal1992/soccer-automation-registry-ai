@@ -3,7 +3,15 @@ import writeFile from 'write-file-atomic';
 import { join } from 'path';
 import { config } from '../config/env.js';
 import { getUpcomingSaturday } from '../utils/helpers.js';
+import { lookupLid } from './registry.js';
 import type { TemplateState, AdminEntry, WeeklyState, BotControlState } from '../types.js';
+
+export interface RotationState {
+  currentIndex: number;
+  rotationList: string[];
+  lastWeekLaundryName: string | null;
+  lastWeekLaundryUserId: string | null;
+}
 
 const DATA_DIR = './data';
 
@@ -31,12 +39,13 @@ async function saveState<T>(filename: string, state: T): Promise<void> {
 export function createDefaultTemplate(): TemplateState {
   return {
     weekOf: getUpcomingSaturday(),
-    warmupTime: '19:15',
-    startTime: '19:30',
-    commitmentTime: '21:30',
+    warmupTime: '20:30',
+    startTime: '20:45',
+    commitmentTime: '22:45',
     slots: new Array(24).fill(null),
     waitingList: [],
     registrationOpen: false,
+    firstApprovalDone: false,
   };
 }
 
@@ -96,10 +105,54 @@ export async function saveBotControl(state: BotControlState): Promise<void> {
   await saveState('bot-control.json', state);
 }
 
+// --- Rotation ---
+
+const DEFAULT_ROTATION: RotationState = {
+  currentIndex: 0,
+  rotationList: [],
+  lastWeekLaundryName: null,
+  lastWeekLaundryUserId: null,
+};
+
+export async function loadRotation(): Promise<RotationState> {
+  return loadState<RotationState>('rotation.json', DEFAULT_ROTATION);
+}
+
+export async function saveRotation(state: RotationState): Promise<void> {
+  await saveState('rotation.json', state);
+}
+
 // --- Reset ---
 
 export async function resetForNewWeek(): Promise<void> {
-  await saveTemplate(createDefaultTemplate());
+  // Before clearing, save the laundry person and times from current week
+  const oldTemplate = await loadTemplate();
+  const laundryPlayer = oldTemplate.slots.find(s => s?.isLaundry);
+  const rotation = await loadRotation();
+  if (laundryPlayer) {
+    rotation.lastWeekLaundryName = laundryPlayer.name;
+    rotation.lastWeekLaundryUserId = laundryPlayer.userId || null;
+    await saveRotation(rotation);
+  }
+
+  // Create new template, preserve times from previous week
+  const newTemplate = createDefaultTemplate();
+  newTemplate.warmupTime = oldTemplate.warmupTime;
+  newTemplate.startTime = oldTemplate.startTime;
+  newTemplate.commitmentTime = oldTemplate.commitmentTime;
+
+  if (rotation.lastWeekLaundryName) {
+    const lid = rotation.lastWeekLaundryUserId || await lookupLid(rotation.lastWeekLaundryName) || '';
+    newTemplate.slots[0] = {
+      name: rotation.lastWeekLaundryName,
+      userId: lid,
+      isLaundry: false,
+      isEquipment: true,
+      isReserve: false,
+    };
+  }
+
+  await saveTemplate(newTemplate);
   await saveWeekly({ userIdMap: {}, messagesCollected: [] });
   await saveBotControl({ sleeping: false });
 }
