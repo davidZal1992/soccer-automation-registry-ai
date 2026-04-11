@@ -22,10 +22,15 @@ vi.mock('./state.js', () => ({
     mockTemplate = structuredClone(t);
     return Promise.resolve();
   }),
+  loadBotControl: vi.fn(() => Promise.resolve({ sleeping: false })),
 }));
 
 vi.mock('./claude.js', () => ({
   parseRegistrationMessages: vi.fn(),
+}));
+
+vi.mock('./registry.js', () => ({
+  updateRegistry: vi.fn(() => Promise.resolve()),
 }));
 
 // Simulate addPlayerToTemplate filling the first null slot

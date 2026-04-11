@@ -1,7 +1,7 @@
 import cron from 'node-cron';
 import type { WASocket } from '@whiskeysockets/baileys';
 import { config } from '../config/env.js';
-import { loadTemplate, saveTemplate, resetForNewWeek, saveBotControl, loadBotControl } from './state.js';
+import { loadTemplate, saveTemplate, resetForNewWeek, saveBotControl, loadBotControl, loadRotation, saveRotation, loadAdmins } from './state.js';
 import { renderTemplate } from './template.js';
 import { processCollectedMessages, sendTemplateToGroup2 } from './registration.js';
 import { logger } from '../utils/logger.js';
@@ -127,14 +127,40 @@ export function setupScheduler(getSock: () => WASocket): void {
     }
   }, { timezone: tz });
 
-  // Friday 12:05 - Process burst registrations (the big batch from 12:00-12:05)
+  // Friday 12:05 - Process burst registrations, send to Group 1 for admin review
   cron.schedule('5 12 * * 5', async () => {
     try {
       const sock = getSock();
-      await processCollectedMessages(sock);
-      logger.info('Processed burst registrations');
+      await processCollectedMessages(sock, { skipGroup2: true });
+      const template = await loadTemplate();
+      if (!template.firstApprovalDone) {
+        const rendered = renderTemplate(template);
+        await sock.sendMessage(config.groupJids.managers, {
+          text: rendered,
+        });
+        logger.info('Sent burst template to Group 1 for approval');
+      }
     } catch (error) {
       logger.error({ error }, 'Failed to process burst registrations');
+    }
+  }, { timezone: tz });
+
+  // Friday 12:30 - Auto-approve if admin hasn't responded
+  cron.schedule('30 12 * * 5', async () => {
+    try {
+      const template = await loadTemplate();
+      if (!template.registrationOpen) return;
+      if (template.firstApprovalDone) return;
+      // Auto-approve
+      const sock = getSock();
+      template.firstApprovalDone = true;
+      await saveTemplate(template);
+      const rendered = renderTemplate(template);
+      await sendTemplateToGroup2(sock, rendered);
+      await sock.sendMessage(config.groupJids.managers, { text: 'לא התקבל אישור עד 12:30, רשימה נשלחה אוטומטית' });
+      logger.info('Auto-approved template at 12:30');
+    } catch (error) {
+      logger.error({ error }, 'Failed to auto-approve');
     }
   }, { timezone: tz });
 
@@ -179,14 +205,34 @@ export function setupScheduler(getSock: () => WASocket): void {
     }
   }, { timezone: tz });
 
-  // Sunday 11:00 - Post clean template to Group 1
+  // Sunday 11:00 - Post rotation admin + clean template to Group 1
   cron.schedule('0 11 * * 0', async () => {
     try {
       const sock = getSock();
+      const rotation = await loadRotation();
+      if (rotation.rotationList.length > 0) {
+        const adminName = rotation.rotationList[rotation.currentIndex % rotation.rotationList.length];
+        // Look up JID from admins.json to @mention
+        const admins = await loadAdmins();
+        const admin = admins.find(a => a.name === adminName);
+        if (admin) {
+          await sock.sendMessage(config.groupJids.managers, {
+            text: `מנהל פותח לסבב הקרוב: @${admin.userId.replace(/@.*/, '')}`,
+            mentions: [admin.userId],
+          });
+        } else {
+          await sock.sendMessage(config.groupJids.managers, {
+            text: `מנהל פותח לסבב הקרוב: ${adminName}`,
+          });
+        }
+        // Advance rotation
+        rotation.currentIndex = (rotation.currentIndex + 1) % rotation.rotationList.length;
+        await saveRotation(rotation);
+      }
       const template = await loadTemplate();
       const rendered = renderTemplate(template);
       await sock.sendMessage(config.groupJids.managers, { text: rendered });
-      logger.info('Posted clean template to Group 1');
+      logger.info('Posted rotation admin + clean template to Group 1');
     } catch (error) {
       logger.error({ error }, 'Failed to post Sunday template');
     }

@@ -68,6 +68,10 @@ export function isAdminCommandWindowOpen(): boolean {
 }
 
 
+export function isApprovalMessage(text: string): boolean {
+  return /מאושר|אני מאשר|אישור/.test(text);
+}
+
 export function parseTimeString(text: string): string | null {
   const match = text.match(/^(\d{1,2}):(\d{2})$/);
   if (!match) return null;

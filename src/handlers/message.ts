@@ -1,6 +1,6 @@
 import type { WASocket, WAMessage, WAMessageKey, WAMessageUpdate } from '@whiskeysockets/baileys';
 import { config } from '../config/env.js';
-import { getSenderJid, normalizeJid, isBotMentioned, getMessageText, isAdminCommandWindowOpen } from '../utils/helpers.js';
+import { getSenderJid, normalizeJid, isBotMentioned, getMessageText, isAdminCommandWindowOpen, isApprovalMessage } from '../utils/helpers.js';
 import { isAdmin, loadTemplate, loadBotControl, saveBotControl } from '../bot/state.js';
 import { executeAdminCommand, overrideTemplateFromText } from '../bot/admin.js';
 import { parseAdminCommandWithLLM } from '../bot/claude.js';
@@ -71,6 +71,24 @@ export function handleMessagesUpsert(sock: WASocket) {
         }
 
         const text = getMessageText(msg).trim();
+
+        // Decrypt fallback: if message body is empty but pushName exists in Group 2
+        if (!text && chatJid === config.groupJids.players) {
+          const pushName = (msg as any).pushName as string | undefined;
+          if (pushName) {
+            logger.warn({ senderJid, pushName }, 'Decrypt fallback — using pushName as registration text');
+            const botControl = await loadBotControl();
+            if (!botControl.sleeping) {
+              const template = await loadTemplate();
+              if (template.registrationOpen) {
+                const msgId = msg.key.id || '';
+                await collectRegistrationMessage(msgId, senderJid, pushName);
+              }
+            }
+          }
+          continue;
+        }
+
         if (!text) continue;
 
         logger.debug({ chatJid, senderJid, text: text.substring(0, 50) }, 'Incoming message');
@@ -144,6 +162,25 @@ async function handleGroup1Message(
     return;
   }
 
+  // Approval detection — simple string match, no LLM needed
+  if (isApprovalMessage(commandText)) {
+    const template = await loadTemplate();
+    if (!template.firstApprovalDone) {
+      // Check if it also has a numbered list (override + approve)
+      if (OVERRIDE_PATTERN.test(commandText)) {
+        logger.info('Approval with override detected');
+        await executeAdminCommand(sock, msg, { type: 'approve_with_override', rawText: commandText }, senderJid);
+      } else {
+        logger.info('Simple approval detected');
+        await executeAdminCommand(sock, msg, { type: 'approve' }, senderJid);
+      }
+      return;
+    } else {
+      await sock.sendMessage(msg.key.remoteJid!, { text: 'כבר אושר' });
+      return;
+    }
+  }
+
   logger.info({ commandText }, 'Parsing admin command with LLM');
 
   // Extract mentioned JIDs (excluding the bot itself)
@@ -172,7 +209,8 @@ async function handleGroup2Message(
   botJid: string,
   botLid?: string,
 ): Promise<void> {
-  logger.info({ senderJid, text: text.substring(0, 50) }, 'Group 2 message received');
+  const pushName = (msg as any).pushName as string | undefined;
+  logger.info({ senderJid, pushName, text: text.substring(0, 50) }, 'Group 2 message received');
 
   const botMentioned = isBotMentioned(msg, botJid, botLid);
 

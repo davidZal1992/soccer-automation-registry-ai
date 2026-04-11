@@ -1,7 +1,8 @@
 import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
 import type { AdminCommand, PlayerSlot, TemplateState } from '../types.js';
-import { loadTemplate, saveTemplate, loadAdmins, saveAdmins } from './state.js';
+import { loadTemplate, saveTemplate, loadAdmins, saveAdmins, loadRotation } from './state.js';
 import { renderTemplate } from './template.js';
+import { lookupLid } from './registry.js';
 import { normalizeJid } from '../utils/helpers.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
@@ -114,6 +115,7 @@ export async function executeAdminCommand(
         userId: normalizeJid(senderJid),
         isLaundry: false,
         isEquipment: false,
+        isReserve: false,
       });
       break;
     }
@@ -161,11 +163,13 @@ export async function executeAdminCommand(
           template.waitingList[eqWaitIdx].isEquipment = true;
         } else {
           // Player not registered yet — add them with equipment flag
+          const eqLid = await lookupLid(command.name) || '';
           addPlayerToTemplate(template, {
             name: command.name,
-            userId: '',
+            userId: eqLid,
             isLaundry: false,
             isEquipment: true,
+            isReserve: false,
           });
         }
       }
@@ -232,11 +236,13 @@ export async function executeAdminCommand(
       }
       if (!found) {
         // Player not registered yet — add them directly to slot 24 with laundry flag
+        const laundryLid = await lookupLid(command.name) || '';
         const newPlayer: PlayerSlot = {
           name: command.name,
-          userId: '',
+          userId: laundryLid,
           isLaundry: true,
           isEquipment: false,
+          isReserve: false,
         };
         if (template.slots[23]) {
           const displaced = template.slots[23];
@@ -270,6 +276,9 @@ export async function executeAdminCommand(
       } else if (command.role === 'laundry') {
         rpSlotIdx = template.slots.findIndex(s => s && s.isLaundry);
         if (rpSlotIdx === -1) rpWaitIdx = template.waitingList.findIndex(w => w.isLaundry);
+      } else if (command.role === 'reserve') {
+        rpSlotIdx = template.slots.findIndex(s => s && s.isReserve);
+        if (rpSlotIdx === -1) rpWaitIdx = template.waitingList.findIndex(w => w.isReserve);
       }
 
       if (rpSlotIdx !== -1) {
@@ -287,9 +296,39 @@ export async function executeAdminCommand(
         const removedPlayer = template.waitingList.splice(rpWaitIdx, 1)[0];
         logger.info({ name: removedPlayer.name, role: command.role }, 'Removed player from waiting list');
       } else {
-        const label = command.name || (command.role === 'equipment' ? 'ציוד' : 'כביסה');
+        const label = command.name || (command.role === 'equipment' ? 'ציוד' : command.role === 'reserve' ? 'מילואים' : 'כביסה');
         await sock.sendMessage(chatJid, { text: `${label} לא נמצא ברשימה` });
         return;
+      }
+      break;
+    }
+
+    case 'set_reserve': {
+      if (!isFullName(command.name)) {
+        await sock.sendMessage(chatJid, { text: 'צריך שם מלא (שם פרטי + משפחה) למילואים' });
+        return;
+      }
+      // Find player by name in slots or waiting list
+      const resSlotIdx = template.slots.findIndex(
+        s => s && s.name === command.name,
+      );
+      if (resSlotIdx !== -1) {
+        template.slots[resSlotIdx]!.isReserve = true;
+      } else {
+        const resWaitIdx = template.waitingList.findIndex(w => w.name === command.name);
+        if (resWaitIdx !== -1) {
+          template.waitingList[resWaitIdx].isReserve = true;
+        } else {
+          // Player not registered yet — add them to first empty slot with reserve flag
+          const resLid = await lookupLid(command.name) || '';
+          addPlayerToTemplate(template, {
+            name: command.name,
+            userId: resLid,
+            isLaundry: false,
+            isEquipment: false,
+            isReserve: true,
+          });
+        }
       }
       break;
     }
@@ -301,6 +340,11 @@ export async function executeAdminCommand(
 
     case 'set_start_time': {
       template.startTime = command.time;
+      break;
+    }
+
+    case 'set_commitment_time': {
+      template.commitmentTime = command.time;
       break;
     }
 
@@ -345,13 +389,57 @@ export async function executeAdminCommand(
     }
 
     case 'override_template': {
-      const parsed = parseOverrideTemplate(command.rawText, template);
+      const parsed = await parseOverrideTemplate(command.rawText, template);
       if (!parsed) {
         await sock.sendMessage(chatJid, { text: 'לא הצלחתי לפענח את הרשימה. שלח רשימה ממוספרת (1. שם, 2. שם...)' });
         return;
       }
       template.slots = parsed.slots;
       template.waitingList = parsed.waitingList;
+      break;
+    }
+
+    case 'approve': {
+      template.firstApprovalDone = true;
+      await saveTemplate(template);
+      const approvedRendered = renderTemplate(template);
+      await sock.sendMessage(config.groupJids.players, { text: approvedRendered });
+      await sock.sendMessage(chatJid, { text: 'רשימה אושרה ונשלחה לקבוצה ✅' });
+      logger.info({ command: command.type, sender: senderJid }, 'Admin approved template');
+      return;
+    }
+
+    case 'approve_with_override': {
+      const approvedParsed = await parseOverrideTemplate(command.rawText, template);
+      if (approvedParsed) {
+        template.slots = approvedParsed.slots;
+        template.waitingList = approvedParsed.waitingList;
+      }
+      template.firstApprovalDone = true;
+      await saveTemplate(template);
+      const overrideRendered = renderTemplate(template);
+      await sock.sendMessage(config.groupJids.players, { text: overrideRendered });
+      await sock.sendMessage(chatJid, { text: 'רשימה עודכנה, אושרה ונשלחה לקבוצה ✅' });
+      logger.info({ command: command.type, sender: senderJid }, 'Admin approved template with override');
+      return;
+    }
+
+    case 'reset_list': {
+      // Clear all names but preserve times and weekOf
+      template.slots = new Array(24).fill(null);
+      template.waitingList = [];
+      // Re-apply equipment person from rotation
+      const rotation = await loadRotation();
+      if (rotation.lastWeekLaundryName) {
+        const lid = rotation.lastWeekLaundryUserId || await lookupLid(rotation.lastWeekLaundryName) || '';
+        template.slots[0] = {
+          name: rotation.lastWeekLaundryName,
+          userId: lid,
+          isLaundry: false,
+          isEquipment: true,
+          isReserve: false,
+        };
+      }
       break;
     }
   }
@@ -362,10 +450,10 @@ export async function executeAdminCommand(
   logger.info({ command: command.type, sender: senderJid }, 'Admin command executed');
 }
 
-function parseOverrideTemplate(
+async function parseOverrideTemplate(
   rawText: string,
   currentTemplate: TemplateState,
-): { slots: (PlayerSlot | null)[]; waitingList: PlayerSlot[] } | null {
+): Promise<{ slots: (PlayerSlot | null)[]; waitingList: PlayerSlot[] } | null> {
   // Build name → userId map from existing template to preserve linked userIds
   const nameToUserId = new Map<string, string>();
   for (const s of currentTemplate.slots) {
@@ -381,8 +469,14 @@ function parseOverrideTemplate(
   let foundAny = false;
   let inWaitingList = false;
 
+  const JUNK_PATTERNS = ['מי שלא כותב שם מלא', 'כל אחד יכול לרשום', 'כביסה מספר'];
+
   for (const line of lines) {
     const trimmed = line.trim();
+
+    // Skip footer/rule lines
+    if (JUNK_PATTERNS.some(p => trimmed.includes(p))) continue;
+    if (/^\*[^*]+\*$/.test(trimmed)) continue; // Lines like *bold rule text*
 
     // Detect waiting list section
     if (trimmed.includes('רשימת המתנה') || trimmed.includes('המתנה')) {
@@ -397,7 +491,8 @@ function parseOverrideTemplate(
       if (inWaitingList && trimmed && !trimmed.startsWith('---')) {
         const cleanName = trimmed.replace(/\(.*?\)/g, '').replace(/\*/g, '').trim();
         if (cleanName && cleanName.split(/\s+/).length >= 2) {
-          waitingList.push({ name: cleanName, userId: nameToUserId.get(cleanName) || '', isLaundry: false, isEquipment: false });
+          const resolvedWaitUserId = nameToUserId.get(cleanName) || await lookupLid(cleanName) || '';
+          waitingList.push({ name: cleanName, userId: resolvedWaitUserId, isLaundry: false, isEquipment: false, isReserve: false });
           foundAny = true;
         }
       }
@@ -413,16 +508,19 @@ function parseOverrideTemplate(
     // Parse name and tags
     const isEquipment = /ציוד/.test(content);
     const isLaundry = /כביסה/.test(content);
+    const isReserve = /מילואים/.test(content);
     const name = content.replace(/\(.*?\)/g, '').replace(/\*/g, '').trim();
 
     if (!name || name.split(/\s+/).length < 2) continue;
 
     const slotIndex = num - 1;
     if (slotIndex >= 0 && slotIndex < 24 && !inWaitingList) {
-      slots[slotIndex] = { name, userId: nameToUserId.get(name) || '', isLaundry, isEquipment };
+      const resolvedUserId = nameToUserId.get(name) || await lookupLid(name) || '';
+      slots[slotIndex] = { name, userId: resolvedUserId, isLaundry, isEquipment, isReserve };
       foundAny = true;
     } else if (inWaitingList) {
-      waitingList.push({ name, userId: nameToUserId.get(name) || '', isLaundry: false, isEquipment: false });
+      const resolvedWaitUserId2 = nameToUserId.get(name) || await lookupLid(name) || '';
+      waitingList.push({ name, userId: resolvedWaitUserId2, isLaundry: false, isEquipment: false, isReserve: false });
       foundAny = true;
     }
   }
@@ -435,7 +533,7 @@ export async function overrideTemplateFromText(
   rawText: string,
 ): Promise<boolean> {
   const template = await loadTemplate();
-  const parsed = parseOverrideTemplate(rawText, template);
+  const parsed = await parseOverrideTemplate(rawText, template);
   if (!parsed) return false;
 
   template.slots = parsed.slots;

@@ -4,6 +4,7 @@ import { renderTemplate } from './template.js';
 import { addPlayerToTemplate, removePlayerFromTemplate, promoteFromWaitingList } from './admin.js';
 import { parseRegistrationMessages } from './claude.js';
 import { normalizeJid } from '../utils/helpers.js';
+import { updateRegistry } from './registry.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import type { CollectedMessage } from '../types.js';
@@ -69,7 +70,10 @@ export async function clearCollectedMessages(): Promise<void> {
   logger.info('Cleared collected messages buffer (bot going to sleep)');
 }
 
-export async function processCollectedMessages(sock: WASocket): Promise<void> {
+export async function processCollectedMessages(
+  sock: WASocket,
+  options?: { skipGroup2?: boolean },
+): Promise<void> {
   const botControl = await loadBotControl();
   if (botControl.sleeping) {
     logger.info('Skipping processCollectedMessages — bot is sleeping');
@@ -83,12 +87,13 @@ export async function processCollectedMessages(sock: WASocket): Promise<void> {
   weekly.messagesCollected = [];
   await saveWeekly(weekly);
 
-  await processMessages(sock, messages);
+  await processMessages(sock, messages, options);
 }
 
 async function processMessages(
   sock: WASocket,
   messages: CollectedMessage[],
+  options?: { skipGroup2?: boolean },
 ): Promise<void> {
   const actions = await parseRegistrationMessages(messages);
   if (actions.length === 0) return;
@@ -121,11 +126,13 @@ async function processMessages(
         continue;
       }
       weekly.userIdMap[normalizedId] = name;
+      await updateRegistry(name, normalizedId);
       addPlayerToTemplate(template, {
         name,
         userId: normalizedId,
         isLaundry: false,
         isEquipment: false,
+        isReserve: false,
       });
     } else if (action.type === 'cancel_waiting') {
       // Security: only allow cancellation if the userId was an actual sender in this batch
@@ -188,18 +195,20 @@ async function processMessages(
   await saveTemplate(template);
   await saveWeekly(weekly);
 
-  // Send template first, then promotion tags
-  const rendered = renderTemplate(template);
-  await sendTemplateToGroup2(sock, rendered);
+  // Send template to Group 2 (unless skipped for admin approval flow)
+  if (!options?.skipGroup2) {
+    const rendered = renderTemplate(template);
+    await sendTemplateToGroup2(sock, rendered);
 
-  if (promotedPlayers.length > 0) {
-    const mentions = promotedPlayers.map(p => p.userId);
-    const tags = promotedPlayers.map(p => `@${p.userId.replace(/@.*/, '')}`).join(' ');
-    const verb = promotedPlayers.length === 1 ? 'נכנסת' : 'נכנסתם';
-    await sock.sendMessage(config.groupJids.players, {
-      text: `${tags} ${verb}`,
-      mentions,
-    });
+    if (promotedPlayers.length > 0) {
+      const mentions = promotedPlayers.map(p => p.userId);
+      const tags = promotedPlayers.map(p => `@${p.userId.replace(/@.*/, '')}`).join(' ');
+      const verb = promotedPlayers.length === 1 ? 'נכנסת' : 'נכנסתם';
+      await sock.sendMessage(config.groupJids.players, {
+        text: `${tags} ${verb}`,
+        mentions,
+      });
+    }
   }
 
   logger.info({ actionCount: actions.length }, 'Processed registration messages');
