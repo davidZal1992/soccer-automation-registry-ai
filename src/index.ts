@@ -3,7 +3,7 @@ import { setupErrorHandlers } from './utils/errors.js';
 // Setup error handlers FIRST before any other code
 setupErrorHandlers();
 
-import makeWASocket, { DisconnectReason, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
 import type { WASocket } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import { logger } from './utils/logger.js';
@@ -25,10 +25,12 @@ async function startSocket(): Promise<void> {
   }
 
   const { state, saveCreds } = await useJsonAuthState('./data/auth');
+  const { version } = await fetchLatestBaileysVersion();
+  logger.info({ version }, 'Using WhatsApp web version');
 
   const sock = makeWASocket({
-    version: [2, 3000, 1033893291],
-    browser: ['SoccerBot', 'Chrome', '145.0.0'],
+    version,
+    browser: Browsers.macOS('Chrome'),
     logger,
     auth: {
       creds: state.creds,

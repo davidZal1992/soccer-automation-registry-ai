@@ -47,6 +47,7 @@ export interface ParsedAction {
 export type AdminCommand =
   | { type: 'register_self' }
   | { type: 'remove_self' }
+  | { type: 'add_player'; name: string }
   | { type: 'set_equipment'; name: string }
   | { type: 'set_laundry'; name: string }
   | { type: 'set_reserve'; name: string }

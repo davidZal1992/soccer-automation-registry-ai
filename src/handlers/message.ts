@@ -3,7 +3,8 @@ import { config } from '../config/env.js';
 import { getSenderJid, normalizeJid, isBotMentioned, getMessageText, isAdminCommandWindowOpen, isApprovalMessage } from '../utils/helpers.js';
 import { isAdmin, loadTemplate, loadBotControl, saveBotControl } from '../bot/state.js';
 import { executeAdminCommand, overrideTemplateFromText } from '../bot/admin.js';
-import { parseAdminCommandWithLLM } from '../bot/claude.js';
+import { parseAdminCommandWithLLM, looksLikePastedTemplate } from '../bot/claude.js';
+import { runAdminAgent, handlePendingConfirmation } from '../bot/adminAgent.js';
 import {
   collectRegistrationMessage,
   removeCollectedMessage,
@@ -11,6 +12,7 @@ import {
   clearCollectedMessages,
 } from '../bot/registration.js';
 import { logger } from '../utils/logger.js';
+import { learnName } from '../bot/registry.js';
 
 /**
  * WhatsApp message edits arrive as a new messages.upsert event (not messages.update).
@@ -58,6 +60,10 @@ export function handleMessagesUpsert(sock: WASocket) {
         if (!chatJid) continue;
 
         const senderJid = normalizeJid(getSenderJid(msg));
+
+        if (chatJid === config.groupJids.players || chatJid === config.groupJids.managers || chatJid === config.groupJids.test) {
+          await learnName((msg as any).pushName, senderJid).catch(err => logger.warn({ err }, 'learnName failed'));
+        }
 
         // Detect WhatsApp edits — come as messages.upsert with protocolMessage type 14,
         // NOT via messages.update. Handle them before the text check.
@@ -143,11 +149,15 @@ async function handleGroup1Message(
   // Must be within command window
   if (!isAdminCommandWindowOpen()) {
     logger.info('Dropped: outside command window');
+    await sock.sendMessage(msg.key.remoteJid!, { text: 'פקודות סגורות עכשיו — נפתחות שוב במוצ״ש ב-23:00' });
     return;
   }
 
   // Strip bot mention from text to get the command
   const commandText = text.replace(/@\d+/g, '').trim();
+
+  // Reply to a pending "are you sure?" (reset / replace list)
+  if (await handlePendingConfirmation(sock, msg, commandText, senderJid)) return;
 
   // Sleep / wake commands — handled before LLM to avoid unnecessary API calls
   if (SLEEP_PATTERN.test(commandText)) {
@@ -186,14 +196,34 @@ async function handleGroup1Message(
   // Extract mentioned JIDs (excluding the bot itself)
   const mentionedJids = getMentionedJids(msg, botJid, botLid);
 
-  const command = await parseAdminCommandWithLLM(commandText, mentionedJids);
-  if (!command) {
-    logger.info({ commandText }, 'LLM returned null — unrecognized command');
+  // Admin / remove-admin need an @mention of the target — keep the strict parser for those.
+  if (mentionedJids.length > 0) {
+    const command = await parseAdminCommandWithLLM(commandText, mentionedJids);
+    if (command && (command.type === 'add_admin' || command.type === 'remove_admin')) {
+      logger.info({ command }, 'Executing admin command');
+      await executeAdminCommand(sock, msg, command, senderJid);
+      return;
+    }
+  }
+
+  // A pasted full list is applied directly, as on the Oracle version (no confirmation round-trip).
+  if (looksLikePastedTemplate(commandText)) {
+    logger.info('Pasted template detected — applying override');
+    await executeAdminCommand(sock, msg, { type: 'override_template', rawText: commandText }, senderJid);
     return;
   }
 
-  logger.info({ command }, 'Executing admin command');
-  await executeAdminCommand(sock, msg, command, senderJid);
+  try {
+    await runAdminAgent(sock, msg, commandText, senderJid);
+  } catch (err) {
+    logger.error({ err }, 'Admin agent failed — falling back to classic parser');
+    const command = await parseAdminCommandWithLLM(commandText, mentionedJids);
+    if (!command) {
+      await sock.sendMessage(msg.key.remoteJid!, { text: 'לא הבנתי — אפשר לנסח שוב?' });
+      return;
+    }
+    await executeAdminCommand(sock, msg, command, senderJid);
+  }
 }
 
 const SLEEP_PATTERN = /^(שינה|לישון|תלך\s*לישון|לך\s*לישון)$/;

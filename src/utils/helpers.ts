@@ -46,6 +46,7 @@ export function getMessageText(msg: WAMessage): string {
 }
 
 export function isAdminCommandWindowOpen(): boolean {
+  return true; // command-hours restriction removed at the admin's request (2026-10-09)
   const now = new Date();
   const israelTime = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Jerusalem' }));
   const day = israelTime.getDay(); // 0=Sun, 6=Sat
