@@ -4,7 +4,7 @@ import { loadTemplate, saveTemplate, loadAdmins, saveAdmins, loadRotation } from
 import { renderTemplate } from './template.js';
 import { lookupLid, loadRegistry } from './registry.js';
 import { namesMatch, nameMatchesPartially } from './nameMatch.js';
-import { normalizeJid } from '../utils/helpers.js';
+import { normalizeJid, stripInvisible } from '../utils/helpers.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 
@@ -619,13 +619,13 @@ async function parseOverrideTemplate(
   // Build name → userId map from existing template to preserve linked userIds
   const nameToUserId = new Map<string, string>();
   for (const s of currentTemplate.slots) {
-    if (s && s.userId) nameToUserId.set(s.name, s.userId);
+    if (s && s.userId) nameToUserId.set(stripInvisible(s.name), s.userId);
   }
   for (const w of currentTemplate.waitingList) {
-    if (w.userId) nameToUserId.set(w.name, w.userId);
+    if (w.userId) nameToUserId.set(stripInvisible(w.name), w.userId);
   }
 
-  const lines = rawText.split('\n');
+  const lines = stripInvisible(rawText).split('\n');
   const slots: (PlayerSlot | null)[] = new Array(24).fill(null);
   const waitingList: PlayerSlot[] = [];
   let foundAny = false;

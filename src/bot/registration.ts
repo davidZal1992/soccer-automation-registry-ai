@@ -6,7 +6,8 @@ import { parseRegistrationMessages } from './claude.js';
 import { normalizeJid } from '../utils/helpers.js';
 import { updateRegistry, loadRegistry } from './registry.js';
 import { loadAdmins } from './state.js';
-import { nameTokens, namesMatch } from './nameMatch.js';
+import { couldBeSamePerson, nameTokens, namesMatch } from './nameMatch.js';
+import { loadPlayerCache } from '../teams/playerCache.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import type { CollectedMessage } from '../types.js';
@@ -138,6 +139,14 @@ function otherPlayerMentioned(text: string, ownNames: string[], knownNames: stri
   return null;
 }
 
+/**
+ * Name fallback for cancels may only hit an entry with no WhatsApp id (override / registered on someone's
+ * behalf), the sender's own, or one the sender registered — never another player who carries the same name.
+ */
+function ownedBy(entry: { userId: string; registeredBy?: string }, senderJid: string): boolean {
+  return !entry.userId || normalizeJid(entry.userId) === senderJid || entry.registeredBy === senderJid;
+}
+
 const HEBREW = /[֐-׿]/;
 
 /**
@@ -168,11 +177,31 @@ async function processMessages(
   const before = listSnapshot(template);
   const registry = await loadRegistry();
   const admins = await loadAdmins();
+  const roster = (await loadPlayerCache()).players; // local copy, empty when unavailable
 
   const namesOfJid = (jid: string): string[] => [
     ...Object.entries(registry).filter(([, id]) => normalizeJid(id) === jid).map(([n]) => n),
     ...admins.filter(a => normalizeJid(a.userId) === jid).map(a => a.name),
+    ...roster.filter(p => p.whatsappId && normalizeJid(p.whatsappId) === jid).map(p => p.name),
   ];
+
+  /**
+   * The sender's own entry when it was added by someone else (friend, admin, pasted list) and so carries no
+   * WhatsApp id of theirs. Only proven identities count — the TeamsBuilder link or the admin list. A WhatsApp
+   * display name is not proof: anyone can set theirs to another player's name.
+   */
+  const claimOwnEntry = (jid: string): void => {
+    const entries = [...template.slots, ...template.waitingList].filter(e => e !== null);
+    if (entries.some(e => normalizeJid(e.userId) === jid)) return;
+    const linked = roster.find(p => p.whatsappId && normalizeJid(p.whatsappId) === jid);
+    const adminName = admins.find(a => normalizeJid(a.userId) === jid)?.name;
+    const own = entries.filter(e => (linked && e.playerId === linked.id) || (!e.userId && namesMatch(e.name, adminName)));
+    if (own.length === 1) own[0].userId = jid;
+  };
+  const reportCancelNotFound = (jid: string): void => {
+    logger.warn({ userId: jid }, 'Cancel from a sender who was not found on the list');
+    unclear.push({ senderJid: jid, text: (textsBySender.get(jid) ?? []).join(' / ') });
+  };
   const knownNames = [
     ...new Set([
       ...template.slots.filter(Boolean).map(s => s!.name),
@@ -241,7 +270,11 @@ async function processMessages(
         continue;
       }
       weekly.userIdMap[normalizedId] = name;
-      const self = isSelfRegistration(name, namesOfJid(normalizedId));
+      // A sender linked in TeamsBuilder is known for sure; otherwise judge by the names seen on their WhatsApp id.
+      const linked = roster.find(p => p.whatsappId && normalizeJid(p.whatsappId) === normalizedId);
+      const self = linked
+        ? [linked.name, ...linked.aliases].some(n => couldBeSamePerson(n, name))
+        : isSelfRegistration(name, namesOfJid(normalizedId));
       let slotUserId = normalizedId;
       if (self) {
         await updateRegistry(name, normalizedId);
@@ -255,6 +288,7 @@ async function processMessages(
       addPlayerToTemplate(template, {
         name,
         userId: slotUserId,
+        registeredBy: normalizedId,
         isLaundry: false,
         isEquipment: false,
         isReserve: false,
@@ -265,6 +299,7 @@ async function processMessages(
         logger.warn({ actionUserId: normalizedId, type: action.type }, 'Blocked cancel — userId is not an actual sender');
         continue;
       }
+      claimOwnEntry(normalizedId);
       // "מבטל המתנה" — only remove from the waiting/holding list, no promotion
       let waitIndex = template.waitingList.findIndex(
         w => normalizeJid(w.userId) === normalizedId,
@@ -272,9 +307,12 @@ async function processMessages(
       // Fallback: the name this sender registered (manual override, or registered on someone's behalf)
       if (waitIndex === -1 && weekly.userIdMap[normalizedId]) {
         const playerName = weekly.userIdMap[normalizedId];
-        waitIndex = template.waitingList.findIndex(w => w.name === playerName);
+        waitIndex = template.waitingList.findIndex(w => w.name === playerName && ownedBy(w, normalizedId));
       }
-      if (waitIndex === -1) continue; // not in holding list, ignore
+      if (waitIndex === -1) {
+        reportCancelNotFound(normalizedId);
+        continue;
+      }
       template.waitingList.splice(waitIndex, 1);
       delete weekly.userIdMap[normalizedId];
     } else if (action.type === 'cancel') {
@@ -283,6 +321,7 @@ async function processMessages(
         logger.warn({ actionUserId: normalizedId, type: action.type }, 'Blocked cancel — userId is not an actual sender');
         continue;
       }
+      claimOwnEntry(normalizedId);
       // Check both weekly map and template directly (player may have been added via Group 1)
       const playerName = weekly.userIdMap[normalizedId];
       const inTemplate = template.slots.some(s => s && normalizeJid(s.userId) === normalizedId)
@@ -295,7 +334,7 @@ async function processMessages(
         }
       } else if (playerName) {
         // Remove by the name this sender registered (override with empty id, or someone they registered)
-        const slotIdx = template.slots.findIndex(s => s && s.name === playerName);
+        const slotIdx = template.slots.findIndex(s => s && s.name === playerName && ownedBy(s, normalizedId));
         if (slotIdx !== -1) {
           template.slots[slotIdx] = null;
           const promoted = promoteFromWaitingList(template, slotIdx);
@@ -303,9 +342,12 @@ async function processMessages(
             promotedPlayers.push({ name: promoted.name, userId: promoted.userId });
           }
         } else {
-          const wIdx = template.waitingList.findIndex(w => w.name === playerName);
+          const wIdx = template.waitingList.findIndex(w => w.name === playerName && ownedBy(w, normalizedId));
           if (wIdx !== -1) template.waitingList.splice(wIdx, 1);
+          else reportCancelNotFound(normalizedId);
         }
+      } else {
+        reportCancelNotFound(normalizedId);
       }
     }
   }

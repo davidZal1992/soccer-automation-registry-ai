@@ -37,6 +37,11 @@ export function isBotMentioned(msg: WAMessage, botJid: string, botLid?: string):
   });
 }
 
+/** Remove invisible formatting characters (word joiner, RTL marks…) that WhatsApp adds to pasted lists. */
+export function stripInvisible(text: string): string {
+  return text.replace(/\p{Cf}/gu, '');
+}
+
 export function getMessageText(msg: WAMessage): string {
   return (
     msg.message?.conversation ||

@@ -52,3 +52,22 @@ export function nameMatchesPartially(candidate: string | undefined, query: strin
   if (queryTokens.length === 0 || candidateTokens.length === 0) return false;
   return queryTokens.every(t => candidateTokens.includes(t));
 }
+
+function withinOneEdit(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 4 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  const [ra, rb] = [a.slice(i), b.slice(i)];
+  return ra.slice(1) === rb.slice(1) || ra.slice(1) === rb || ra === rb.slice(1);
+}
+
+/**
+ * Could two names belong to one person? Every word of the shorter name must appear in the longer one,
+ * allowing one letter of difference in longer words ("דודו ברענון" / "דודו ברנון", "בר" / "בר לביא").
+ * A shared family name alone is not enough: "רון כהן" and "משה כהן" are different people.
+ */
+export function couldBeSamePerson(a: string, b: string): boolean {
+  const [short, long] = [nameTokens(a), nameTokens(b)].sort((x, y) => x.length - y.length);
+  return short.length > 0 && short.every(s => long.some(l => withinOneEdit(s, l)));
+}

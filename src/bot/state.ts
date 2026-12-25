@@ -4,6 +4,9 @@ import { join } from 'path';
 import { config } from '../config/env.js';
 import { getUpcomingSaturday } from '../utils/helpers.js';
 import { lookupLid } from './registry.js';
+import { loadPlayerCache } from '../teams/playerCache.js';
+import { annotateTemplate } from '../teams/resolve.js';
+import { logger } from '../utils/logger.js';
 import type { TemplateState, AdminEntry, WeeklyState, BotControlState } from '../types.js';
 
 export interface RotationState {
@@ -54,7 +57,23 @@ export async function loadTemplate(): Promise<TemplateState> {
 }
 
 export async function saveTemplate(state: TemplateState): Promise<void> {
+  await attachPlayerIds(state);
   await saveState('template.json', state);
+}
+
+/**
+ * Give every slot its TeamsBuilder id from the local roster copy (no network). Covers every way a
+ * player enters the list — registration, admin add/replace, pasted override. Never throws: ids are
+ * an add-on and must not break saving the list.
+ */
+export async function attachPlayerIds(state: TemplateState): Promise<void> {
+  try {
+    const cache = await loadPlayerCache();
+    if (cache.players.length === 0) return;
+    annotateTemplate(state, cache.players);
+  } catch (err) {
+    logger.warn({ errMessage: (err as Error)?.message }, 'Could not attach TeamsBuilder ids');
+  }
 }
 
 // --- Admins ---

@@ -4,6 +4,8 @@ export interface PlayerSlot {
   isLaundry: boolean;
   isEquipment: boolean;
   isReserve: boolean;
+  registeredBy?: string; // WhatsApp id of the sender who registered this entry (may differ from userId)
+  playerId?: number; // TeamsBuilder player id — set by attachPlayerIds, never typed by hand
 }
 
 export interface TemplateState {

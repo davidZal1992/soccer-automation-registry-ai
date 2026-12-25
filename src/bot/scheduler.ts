@@ -6,6 +6,19 @@ import { loadTemplate, saveTemplate, resetForNewWeek, saveBotControl, loadBotCon
 import { renderTemplate } from './template.js';
 import { processCollectedMessages, sendTemplateToGroup2 } from './registration.js';
 import { logger } from '../utils/logger.js';
+import { refreshPlayerCache, teamsBuilderClientFromEnv } from '../teams/playerCache.js';
+
+/** Keep the local TeamsBuilder roster fresh. Never throws; registration never waits for this. */
+async function refreshRosterQuietly(): Promise<void> {
+  const client = teamsBuilderClientFromEnv();
+  if (!client) return;
+  try {
+    const cache = await refreshPlayerCache(client, { attempts: 2, baseDelayMs: 30_000 });
+    logger.info({ players: cache.players.length }, 'TeamsBuilder roster refreshed');
+  } catch (err) {
+    logger.warn({ errMessage: (err as Error)?.message }, 'TeamsBuilder roster refresh failed — using cached copy');
+  }
+}
 
 let schedulerInitialized = false;
 const tz = 'Asia/Jerusalem';
@@ -93,6 +106,10 @@ export function setupScheduler(getSock: () => WASocket): void {
     return;
   }
   schedulerInitialized = true;
+
+  // TeamsBuilder roster copy: at startup and hourly (fire-and-forget)
+  void refreshRosterQuietly();
+  cron.schedule('7 * * * *', () => void refreshRosterQuietly(), { timezone: tz });
 
   // On startup: if it's Saturday and registration is open, re-schedule the timers
   (async () => {

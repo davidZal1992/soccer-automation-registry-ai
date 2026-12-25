@@ -8,6 +8,10 @@ import { loadRegistry } from './registry.js';
 import { renderTemplate } from './template.js';
 import { parseTimeString } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
+import { config } from '../config/env.js';
+import { generateTeams, describeTeamsState } from '../teams/flow.js';
+import { teamsFlowDeps } from '../teams/deps.js';
+import { teamsBuilderClientFromEnv } from '../teams/playerCache.js';
 
 const client = new Anthropic();
 const ADMIN_MODEL = process.env.ADMIN_MODEL || 'claude-haiku-5-5';
@@ -23,7 +27,8 @@ const SYSTEM_PROMPT = `You are the admin assistant of a Hebrew WhatsApp bot that
 An admin wrote you a free-text message in Hebrew. Understand what they want and carry it out with the tools.
 
 Rules:
-- Use only the tools. You cannot message the players group, change bot settings, or do anything outside the registration list, roles, times and admins.
+- Use only the tools. You cannot message the players group, change bot settings, or do anything outside the registration list, roles, times, admins and team splits.
+- Team splits: when make_teams is available and the admin asks to make teams or for another/new split — e.g. "תעשה קבוצות", "קבוצות", "תחלק לקבוצות", "תעשה שוב", "שוב", "חלוקה חדשה", "תחלק מחדש", "תערבב את הקבוצות", "לא טוב, עוד אחת" — call make_teams. While a split is waiting for approval (see "Teams:" below), a bare "תעשה שוב"/"שוב" means a new split. You can never send or approve teams: that is only done by an admin reacting 👍 on the teams message — if asked to send/approve teams, call no tools and tell them to react 👍 on the teams message.
 - Names: always pass names EXACTLY as they appear in "Current list" or "Known people" below. Fix typos and spelling variants (ג׳רי = גרי, missing letters, first name only) by picking the matching known name. If two people could match, ask which one instead of guessing.
 - A person not in "Known people" can still be added — use the full name the admin wrote.
 - "אותי" / "אני" refers to the admin who wrote the message (register_self / remove_self).
@@ -50,6 +55,7 @@ const TOOLS: Anthropic.Tool[] = [
   { name: 'clear_role', description: 'Remove whoever currently holds a duty (removes that player from the list).', input_schema: { type: 'object', properties: { role: { type: 'string', enum: ['equipment', 'laundry', 'reserve'] } }, required: ['role'], additionalProperties: false } },
   { name: 'set_times', description: 'Change game times (HH:MM, 24h). Pass only the ones that change.', input_schema: { type: 'object', properties: { warmup: { type: 'string', description: 'חימום' }, start: { type: 'string', description: 'התחלה' }, commitment: { type: 'string', description: 'התחייבות' } }, additionalProperties: false } },
   { name: 'show_list', description: 'Send the current registration list to the chat.', input_schema: noInput },
+  { name: 'make_teams', description: 'Make a new split of the 24 players on the list into 3 teams and post it in this chat for approval (an admin approves by reacting 👍). Use for making teams and for redoing/reshuffling them.', input_schema: noInput },
   { name: 'reset_list', description: 'Clear ALL players from the list (keeps times). Asks the admin to confirm first.', input_schema: noInput },
   { name: 'replace_list', description: 'Replace the whole list with the numbered list pasted in the admin message. Asks the admin to confirm first.', input_schema: noInput },
 ];
@@ -98,6 +104,11 @@ export async function handlePendingConfirmation(
   return false;
 }
 
+/** Teams are made from the admins group only — never from the players group or any other chat. */
+function teamsAllowedIn(chatJid: string | null | undefined): boolean {
+  return chatJid === config.groupJids.managers && teamsBuilderClientFromEnv() !== null;
+}
+
 export async function runAdminAgent(
   sock: WASocket, msg: WAMessage, text: string, senderJid: string,
 ): Promise<void> {
@@ -109,12 +120,15 @@ export async function runAdminAgent(
   const senderName = admins.find(a => a.userId === senderJid)?.name ?? 'admin';
   const known = [...new Set([...admins.map(a => a.name), ...Object.keys(registry)])].slice(0, 500);
 
+  const teamsEnabled = teamsAllowedIn(chatJid);
+  const teamsLine = teamsEnabled ? await describeTeamsState().catch(() => '') : '';
   const messages: Anthropic.MessageParam[] = [
-    { role: 'user', content: `${describeState(template, admins.map(a => a.name), known, senderName)}\n\nAdmin message:\n${text}` },
+    { role: 'user', content: `${describeState(template, admins.map(a => a.name), known, senderName)}${teamsLine ? `\n${teamsLine}` : ''}\n\nAdmin message:\n${text}` },
   ];
 
   let changed = false;
   let showList = false;
+  let teamsPosted = false; // the teams flow posts its own messages
   let finalText = '';
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
@@ -122,7 +136,7 @@ export async function runAdminAgent(
       model: ADMIN_MODEL,
       max_tokens: 2048,
       system: SYSTEM_PROMPT,
-      tools: TOOLS,
+      tools: teamsEnabled ? TOOLS : TOOLS.filter(t => t.name !== 'make_teams'),
       messages,
     });
 
@@ -142,6 +156,7 @@ export async function runAdminAgent(
       logger.info({ tool: tu.name, input: tu.input, outcome: outcome.result }, 'Admin agent tool call');
       if (outcome.changed) changed = true;
       if (outcome.showList) showList = true;
+      if (outcome.teamsPosted) teamsPosted = true;
       results.push({ type: 'tool_result', tool_use_id: tu.id, content: outcome.result, is_error: outcome.error });
     }
     messages.push({ role: 'user', content: results });
@@ -157,6 +172,9 @@ export async function runAdminAgent(
     }
   }
 
+  // A pure "make teams" request already produced its own messages — don't add a summary line.
+  if (teamsPosted && !changed && !showList) return;
+
   const parts: string[] = [];
   if (finalText) parts.push(finalText);
   if (tagged.length) parts.push(`תייגתי בקבוצה הראשית: ${tagged.join(', ')}`);
@@ -167,7 +185,7 @@ export async function runAdminAgent(
 
 async function runTool(
   sock: WASocket, msg: WAMessage, name: string, input: Record<string, unknown>, senderJid: string, rawText: string,
-): Promise<{ result: string; changed?: boolean; showList?: boolean; error?: boolean }> {
+): Promise<{ result: string; changed?: boolean; showList?: boolean; error?: boolean; teamsPosted?: boolean }> {
   const str = (k: string) => (typeof input[k] === 'string' ? (input[k] as string).trim() : '');
   // Verify the command really changed the list — some rules (e.g. one admin can't give another admin a duty,
   // or an unknown name) make the executor return without changes.
@@ -231,6 +249,11 @@ async function runTool(
       return done.length ? { result: `done: ${done.join(', ')}`, changed: true } : { result: 'no time given', error: true };
     }
     case 'show_list': return { result: 'the list will be sent', showList: true };
+    case 'make_teams': {
+      if (!teamsAllowedIn(msg.key.remoteJid)) return { result: 'team generation is not available in this chat', error: true };
+      await generateTeams(teamsFlowDeps(sock), senderJid);
+      return { result: 'done — the teams (or the reason they could not be made) were posted in this chat', teamsPosted: true };
+    }
     case 'reset_list': return ask({ type: 'reset_list' }, 'לאפס את כל הרשימה? ענה "@בוט כן" לאישור או "@בוט לא" לביטול');
     case 'replace_list': return ask({ type: 'override_template', rawText }, 'להחליף את כל הרשימה ברשימה ששלחת? ענה "@בוט כן" לאישור או "@בוט לא" לביטול');
     default: return { result: `unknown tool ${name}`, error: true };

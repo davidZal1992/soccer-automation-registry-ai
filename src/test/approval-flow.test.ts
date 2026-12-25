@@ -70,6 +70,7 @@ vi.mock('../config/env.js', () => ({
 }));
 
 vi.mock('../utils/helpers.js', () => ({
+  stripInvisible: (t: string) => t,
   normalizeJid: vi.fn((jid: string) => jid),
 }));
 

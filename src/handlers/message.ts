@@ -13,6 +13,8 @@ import {
 } from '../bot/registration.js';
 import { logger } from '../utils/logger.js';
 import { learnName } from '../bot/registry.js';
+import { handleTeamsReaction } from '../teams/flow.js';
+import { teamsFlowDeps } from '../teams/deps.js';
 
 /**
  * WhatsApp message edits arrive as a new messages.upsert event (not messages.update).
@@ -117,6 +119,10 @@ export function handleMessagesUpsert(sock: WASocket) {
         // Emoji approval: an admin reacting to the 12:05 approval message approves the list.
         const reaction = msg.message?.reactionMessage;
         if (reaction && chatJid === config.groupJids.managers) {
+          // Team generation (⚽ / 👍 / 🔄) on the flow's own messages
+          if (await handleTeamsReaction(teamsFlowDeps(sock), { targetId: reaction.key?.id, emoji: reaction.text, senderJid })) {
+            continue;
+          }
           const pendingId = await loadPendingApprovalMessageId();
           if (reaction.text && pendingId && reaction.key?.id === pendingId && (await isAdmin(senderJid))) {
             const template = await loadTemplate();
