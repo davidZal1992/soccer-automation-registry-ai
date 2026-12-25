@@ -14,6 +14,7 @@ export interface LinkProposal {
   playerId: number;
   playerName: string;
   matchedNames: string[]; // registry display names that matched this player
+  fromAdminList: boolean; // otherwise only a WhatsApp display name, which its owner can set to anything
 }
 
 export interface ReviewItem {
@@ -95,7 +96,8 @@ export function planBackfill(registry: Registry, players: TbPlayer[], admins: Kn
       continue;
     }
     const [[playerId, matchedNames]] = [...perPlayer];
-    proposals.push({ whatsappId, playerId, playerName: byId.get(playerId)!.name, matchedNames });
+    const fromAdminList = admins.some(a => normalizeJid(a.userId) === whatsappId && matchedNames.includes(a.name));
+    proposals.push({ whatsappId, playerId, playerName: byId.get(playerId)!.name, matchedNames, fromAdminList });
   }
 
   // Players claimed by several ids
@@ -155,7 +157,7 @@ export function formatPlanReport(plan: BackfillPlan): string {
   lines.push(`- registry names with no TeamsBuilder match: ${plan.unmatchedNames.length}`);
   lines.push(`- TeamsBuilder players still without WhatsApp: ${plan.playersWithoutWhatsapp.length}`, '');
   lines.push('## Auto-link (exact normalized, unique)');
-  for (const l of plan.link) lines.push(`- ${l.playerName} (#${l.playerId}) ← ${l.whatsappId}  [${l.matchedNames.join(' / ')}]`);
+  for (const l of plan.link) lines.push(`- ${l.playerName} (#${l.playerId}) ← ${l.whatsappId}  [${l.matchedNames.join(' / ')}] ${l.fromAdminList ? '(admin list)' : '(WhatsApp name — check)'}`);
   lines.push('', '## Needs review');
   for (const r of plan.review) {
     lines.push(`- ${r.reason}: names [${r.names.join(' / ')}] id ${r.whatsappId ?? '-'} → ${r.candidates.map(c => `${c.name} (#${c.id})`).join(', ')}`);

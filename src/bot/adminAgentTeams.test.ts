@@ -14,7 +14,7 @@ vi.mock('./state.js', () => ({
   })),
   loadAdmins: vi.fn(async () => [{ userId: 'admin@lid', name: 'מנהל' }]),
 }));
-vi.mock('./registry.js', () => ({ loadRegistry: vi.fn(async () => ({})) }));
+vi.mock('./registry.js', () => ({ loadRegistry: vi.fn(async () => ({})), cleanDisplayName: (n: string) => n }));
 vi.mock('./admin.js', () => ({ executeAdminCommand: vi.fn(), announcePromotions: vi.fn(async () => []) }));
 vi.mock('../teams/flow.js', () => ({
   generateTeams,

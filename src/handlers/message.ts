@@ -1,7 +1,7 @@
 import type { WASocket, WAMessage, WAMessageKey, WAMessageUpdate } from '@whiskeysockets/baileys';
 import { config } from '../config/env.js';
 import { getSenderJid, normalizeJid, isBotMentioned, getMessageText, isAdminCommandWindowOpen, isApprovalMessage } from '../utils/helpers.js';
-import { isAdmin, loadTemplate, loadBotControl, saveBotControl, loadPendingApprovalMessageId, savePendingApprovalMessageId } from '../bot/state.js';
+import { isAdmin, loadAdmins, loadTemplate, loadBotControl, saveBotControl, loadPendingApprovalMessageId, savePendingApprovalMessageId } from '../bot/state.js';
 import { executeAdminCommand, overrideTemplateFromText } from '../bot/admin.js';
 import { parseAdminCommandWithLLM, looksLikePastedTemplate } from '../bot/claude.js';
 import { runAdminAgent, handlePendingConfirmation } from '../bot/adminAgent.js';
@@ -13,6 +13,7 @@ import {
 } from '../bot/registration.js';
 import { logger } from '../utils/logger.js';
 import { learnName } from '../bot/registry.js';
+import { loadPlayerCache } from '../teams/playerCache.js';
 import { handleTeamsReaction } from '../teams/flow.js';
 import { teamsFlowDeps } from '../teams/deps.js';
 
@@ -87,7 +88,12 @@ export function handleMessagesUpsert(sock: WASocket) {
         const senderJid = normalizeJid(getSenderJid(msg));
 
         if (chatJid === config.groupJids.players || chatJid === config.groupJids.managers || chatJid === config.groupJids.test) {
-          await learnName((msg as any).pushName, senderJid).catch(err => logger.warn({ err }, 'learnName failed'));
+          const roster = (await loadPlayerCache()).players;
+          const knownPeople = [
+            ...await loadAdmins(),
+            ...roster.flatMap(p => (p.whatsappId ? [p.name, ...p.aliases].map(name => ({ name, userId: p.whatsappId! })) : [])),
+          ];
+          await learnName((msg as any).pushName, senderJid, knownPeople).catch(err => logger.warn({ err }, 'learnName failed'));
         }
 
         // Detect WhatsApp edits — come as messages.upsert with protocolMessage type 14,

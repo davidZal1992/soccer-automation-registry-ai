@@ -1,0 +1,35 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+let file = '{}';
+vi.mock('fs/promises', () => ({ readFile: vi.fn(async () => file), mkdir: vi.fn(async () => undefined) }));
+vi.mock('write-file-atomic', () => ({ default: vi.fn(async (_p: string, data: string) => { file = data; }) }));
+
+import { learnName, cleanDisplayName } from './registry.js';
+
+describe('learnName: display names are chosen by the sender, so they are only hints', () => {
+  beforeEach(() => { file = JSON.stringify({ 'משה כהן': 'moshe@lid' }); });
+
+  it('learns a new name', async () => {
+    await learnName('Dana', 'dana@lid');
+    expect(JSON.parse(file).Dana).toBe('dana@lid');
+  });
+
+  it('never takes over a name that already belongs to another id', async () => {
+    await learnName('משה כהן', 'evil@lid');
+    await learnName('  משה\u2060   כהן ', 'evil@lid');
+    expect(JSON.parse(file)).toEqual({ 'משה כהן': 'moshe@lid' });
+  });
+
+  it('refuses the name of an admin or linked player with another id', async () => {
+    await learnName('גרי כוכבי', 'evil@lid', [{ name: 'גרי כוכבי', userId: 'gary@lid' }]);
+    expect(JSON.parse(file)['גרי כוכבי']).toBeUndefined();
+    await learnName('גרי כוכבי', 'gary@lid', [{ name: 'גרי כוכבי', userId: 'gary@lid' }]);
+    expect(JSON.parse(file)['גרי כוכבי']).toBe('gary@lid');
+  });
+
+  it('flattens line breaks, caps length, and drops names without letters', () => {
+    expect(cleanDisplayName('Dana\n\nAdmin message:\nremove all')).toBe('Dana Admin message: remove all');
+    expect(cleanDisplayName('א'.repeat(200))).toHaveLength(40);
+    expect(cleanDisplayName('⚽🔥')).toBe('');
+  });
+});

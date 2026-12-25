@@ -77,4 +77,9 @@ describe('planBackfill', () => {
     expect(plan.link).toEqual([]);
     expect(plan.review[0].reason).toBe('id_matches_several_players');
   });
+
+  it('marks which links rest only on a WhatsApp display name', () => {
+    const plan = planBackfill({ 'בר לביא': '5@lid' }, [p('בר לביא'), p('גרי כוכבי')], [{ name: 'גרי כוכבי', userId: '6@lid' }]);
+    expect(Object.fromEntries(plan.link.map(l => [l.playerName, l.fromAdminList]))).toEqual({ 'בר לביא': false, 'גרי כוכבי': true });
+  });
 });

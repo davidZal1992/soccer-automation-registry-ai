@@ -33,14 +33,14 @@ vi.mock('../bot/state.js', () => ({
 vi.mock('../bot/admin.js', () => ({
   executeAdminCommand: vi.fn(), overrideTemplateFromText: vi.fn(), announcePromotions: vi.fn(async () => []),
 }));
-vi.mock('../bot/registry.js', () => ({ learnName: vi.fn(async () => {}), loadRegistry: vi.fn(async () => ({})) }));
+vi.mock('../bot/registry.js', () => ({ learnName: vi.fn(async () => {}), cleanDisplayName: (n: string) => n, loadRegistry: vi.fn(async () => ({})) }));
 vi.mock('../bot/registration.js', () => ({
   collectRegistrationMessage: vi.fn(), removeCollectedMessage: vi.fn(),
   editCollectedMessage: vi.fn(), clearCollectedMessages: vi.fn(),
 }));
 vi.mock('../teams/flow.js', () => ({ generateTeams, handleTeamsReaction, describeTeamsState: vi.fn(async () => 'Teams: none') }));
 vi.mock('../teams/deps.js', () => ({ teamsFlowDeps: vi.fn(() => ({})) }));
-vi.mock('../teams/playerCache.js', () => ({ teamsBuilderClientFromEnv: vi.fn(() => ({})) }));
+vi.mock('../teams/playerCache.js', () => ({ teamsBuilderClientFromEnv: vi.fn(() => ({})), loadPlayerCache: vi.fn(async () => ({ players: [] })) }));
 
 import { handleMessagesUpsert } from './message.js';
 
