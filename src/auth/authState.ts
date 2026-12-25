@@ -2,7 +2,16 @@ import { readFile, mkdir } from 'fs/promises';
 import writeFile from 'write-file-atomic';
 import { join } from 'path';
 import { initAuthCreds, BufferJSON } from '@whiskeysockets/baileys';
-import type { AuthenticationCreds, SignalDataTypeMap, SignalKeyStore } from '@whiskeysockets/baileys';
+import type { AuthenticationCreds, MessageSecretRecord, SignalDataTypeMap, SignalKeyStore } from '@whiskeysockets/baileys';
+
+// Baileys keeps a secret per message so it can read encrypted edits. Scheduled messages arrive up to 30 days
+// early; anything older can no longer be edited, and would only make keys.json grow forever.
+const MESSAGE_SECRET_MAX_AGE_S = 31 * 24 * 60 * 60;
+
+function dropOldMessageSecrets(secrets: Record<string, MessageSecretRecord> | undefined): void {
+  const oldest = Date.now() / 1000 - MESSAGE_SECRET_MAX_AGE_S;
+  for (const id in secrets) if ((secrets[id].timestampS ?? Infinity) < oldest) delete secrets[id];
+}
 
 /**
  * Custom auth state implementation using atomic file writes
@@ -86,6 +95,7 @@ export async function useJsonAuthState(dataDir: string) {
           }
         }
       }
+      dropOldMessageSecrets(keysData['message-secret'] as unknown as Record<string, MessageSecretRecord>);
       await saveKeys();
     }
   };

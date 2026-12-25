@@ -4,6 +4,7 @@ export interface PlayerSlot {
   isLaundry: boolean;
   isEquipment: boolean;
   isReserve: boolean;
+  registeredBy?: string; // sender whose message created this entry; only they can correct it by editing
 }
 
 export interface TemplateState {
@@ -29,6 +30,8 @@ export interface BotControlState {
 export interface WeeklyState {
   userIdMap: Record<string, string>; // userId -> name
   messagesCollected: CollectedMessage[];
+  // userId -> ids of the messages that registered them. Editing one of these later corrects the name on the list.
+  registeredMsgIds?: Record<string, string[]>;
 }
 
 export interface CollectedMessage {
@@ -36,10 +39,14 @@ export interface CollectedMessage {
   senderJid: string;
   text: string;
   timestamp: number;
+  edited?: boolean; // the newest text of a message that was already processed (or skipped) with its old text
+  attempts?: number; // failed parse attempts — the message is retried until MAX_PARSE_ATTEMPTS
 }
 
 export interface ParsedAction {
-  type: 'register' | 'cancel' | 'cancel_waiting';
+  // third_party: the sender reported someone ELSE (e.g. "וקסמן ביטל") — never applied, only reported to the admins
+  // unclear: maybe about the sender's own participation but not explicit (e.g. "מחקתי בטעות") — never applied, reported to the admins
+  type: 'register' | 'cancel' | 'cancel_waiting' | 'third_party' | 'unclear';
   name: string;
   userId: string;
 }
@@ -47,6 +54,7 @@ export interface ParsedAction {
 export type AdminCommand =
   | { type: 'register_self' }
   | { type: 'remove_self' }
+  | { type: 'add_player'; name: string }
   | { type: 'set_equipment'; name: string }
   | { type: 'set_laundry'; name: string }
   | { type: 'set_reserve'; name: string }
@@ -57,6 +65,7 @@ export type AdminCommand =
   | { type: 'add_admin'; name: string; jid: string }
   | { type: 'remove_admin'; jid: string }
   | { type: 'remove_player'; name?: string; role?: 'equipment' | 'laundry' | 'reserve' }
+  | { type: 'replace_player'; outName: string; inName: string }
   | { type: 'override_template'; rawText: string }
   | { type: 'approve' }
   | { type: 'approve_with_override'; rawText: string }

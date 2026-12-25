@@ -3,7 +3,7 @@ import { setupErrorHandlers } from './utils/errors.js';
 // Setup error handlers FIRST before any other code
 setupErrorHandlers();
 
-import makeWASocket, { DisconnectReason, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
 import type { WASocket } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import { logger } from './utils/logger.js';
@@ -11,11 +11,15 @@ import { config } from './config/env.js';
 import { useJsonAuthState } from './auth/authState.js';
 import { handleCredsUpdate } from './handlers/credentials.js';
 import { handleMessagesUpsert, handleMessagesDelete, handleMessagesUpdate } from './handlers/message.js';
+import { FileCacheStore } from './auth/fileCacheStore.js';
 import { setupScheduler } from './bot/scheduler.js';
 import { bulkUpdateFromParticipants } from './bot/registry.js';
 
 let currentSock: WASocket | null = null;
 let schedulerSetup = false;
+
+// Players schedule their registration days ahead. Kept on disk so a reconnect or restart doesn't lose them.
+const scheduledMessageCache = new FileCacheStore('./data/scheduled-messages.json', 30 * 24 * 60 * 60 * 1000);
 
 async function startSocket(): Promise<void> {
   // Close previous socket if it exists to prevent conflict errors
@@ -25,19 +29,23 @@ async function startSocket(): Promise<void> {
   }
 
   const { state, saveCreds } = await useJsonAuthState('./data/auth');
+  const { version } = await fetchLatestBaileysVersion();
+  logger.info({ version }, 'Using WhatsApp web version');
 
   const sock = makeWASocket({
-    version: [2, 3000, 1033893291],
-    browser: ['SoccerBot', 'Chrome', '145.0.0'],
+    version,
+    browser: Browsers.macOS('Chrome'),
     logger,
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
     generateHighQualityLinkPreview: true,
+    scheduledMessageCache,
   });
 
   currentSock = sock;
+  logOutgoingMessages(sock);
 
   sock.ev.on('creds.update', handleCredsUpdate(saveCreds));
 
@@ -101,9 +109,26 @@ async function startSocket(): Promise<void> {
 
   sock.ev.on('messages.upsert', handleMessagesUpsert(sock));
   sock.ev.on('messages.delete', handleMessagesDelete());
-  sock.ev.on('messages.update', handleMessagesUpdate());
+  sock.ev.on('messages.update', handleMessagesUpdate(sock));
 
   logger.info('Starting WhatsApp bot...');
 }
 
 startSocket();
+
+// Log every message the bot sends (target chat, text, tags), so incidents can be reconstructed.
+function logOutgoingMessages(sock: WASocket): void {
+  const send = sock.sendMessage.bind(sock);
+  sock.sendMessage = (async (jid: string, content: any, options?: any) => {
+    const result = await send(jid, content, options);
+    const group = jid === config.groupJids.players ? 'players' : jid === config.groupJids.managers ? 'managers'
+      : jid === config.groupJids.test ? 'test' : jid;
+    if (content?.delete) {
+      logger.info({ group, deleted: content.delete.id }, 'Bot deleted message');
+    } else {
+      logger.info({ group, text: typeof content?.text === 'string' ? content.text.slice(0, 1500) : undefined,
+        mentions: content?.mentions, id: result?.key?.id }, 'Bot sent message');
+    }
+    return result;
+  }) as typeof sock.sendMessage;
+}

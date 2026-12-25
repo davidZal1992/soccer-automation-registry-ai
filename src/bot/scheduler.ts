@@ -1,6 +1,7 @@
 import cron from 'node-cron';
 import type { WASocket } from '@whiskeysockets/baileys';
 import { config } from '../config/env.js';
+import { savePendingApprovalMessageId } from './state.js';
 import { loadTemplate, saveTemplate, resetForNewWeek, saveBotControl, loadBotControl, loadRotation, saveRotation, loadAdmins } from './state.js';
 import { renderTemplate } from './template.js';
 import { processCollectedMessages, sendTemplateToGroup2 } from './registration.js';
@@ -9,33 +10,81 @@ import { logger } from '../utils/logger.js';
 let schedulerInitialized = false;
 const tz = 'Asia/Jerusalem';
 
+// Game-day timers, anchored to the template's warmup time:
+//   warmup-25: process queued messages + post "ביטולים אחרונים עד <warmup-10>" to the players group
+//   warmup-10: process the last messages, then close registration
+const WARNING_BEFORE_WARMUP_MIN = 25;
+const CLOSE_BEFORE_WARMUP_MIN = 10;
+let warningTimer: ReturnType<typeof setTimeout> | null = null;
+let closeTimer: ReturnType<typeof setTimeout> | null = null;
+let storedGetSock: (() => WASocket) | null = null;
+
+function hhmm(totalMinutes: number): string {
+  const m = ((totalMinutes % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+
 function scheduleSaturdayTimers(getSock: () => WASocket, warmupTime: string): void {
+  storedGetSock = getSock;
+  if (warningTimer) clearTimeout(warningTimer);
+  if (closeTimer) clearTimeout(closeTimer);
+  warningTimer = null;
+  closeTimer = null;
+
   const [warmH, warmM] = warmupTime.split(':').map(Number);
+  const warmupMin = warmH * 60 + warmM;
+  const warningMin = warmupMin - WARNING_BEFORE_WARMUP_MIN;
+  const closeMin = warmupMin - CLOSE_BEFORE_WARMUP_MIN;
 
-  const now = new Date();
-  const israelNow = new Date(now.toLocaleString('en-US', { timeZone: tz }));
+  const israelNow = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));
+  const nowMin = israelNow.getHours() * 60 + israelNow.getMinutes() + israelNow.getSeconds() / 60;
+  const msUntil = (targetMin: number) => (targetMin - nowMin) * 60_000;
 
-  // 2 hours before warmup: close registration, process last messages
-  const closeTime = new Date(israelNow);
-  closeTime.setHours(warmH - 2, warmM, 0, 0);
+  if (msUntil(warningMin) > 0) {
+    warningTimer = setTimeout(async () => {
+      try {
+        const sock = getSock();
+        const t = await loadTemplate();
+        if (!t.registrationOpen) return;
+        await processCollectedMessages(sock);
+        await sock.sendMessage(config.groupJids.players, { text: `ביטולים אחרונים עד ${hhmm(closeMin)}` });
+        logger.info({ cutoff: hhmm(closeMin) }, 'Sent last-cancellations warning');
+      } catch (error) {
+        logger.error({ error }, 'Failed to send last-cancellations warning');
+      }
+    }, msUntil(warningMin));
+  }
 
-  const msUntilClose = closeTime.getTime() - israelNow.getTime();
-
-  if (msUntilClose > 0) {
-    setTimeout(async () => {
+  if (msUntil(closeMin) > 0) {
+    closeTimer = setTimeout(async () => {
       try {
         const sock = getSock();
         await processCollectedMessages(sock);
         const t = await loadTemplate();
         t.registrationOpen = false;
         await saveTemplate(t);
-        logger.info('Closed registration (2h before warmup)');
+        logger.info({ time: hhmm(closeMin) }, 'Closed registration (warmup-10)');
+        // Tell the admins the bot stopped — from here on, changes are manual.
+        await sock.sendMessage(config.groupJids.managers, {
+          text: `🛑 הבוט הפסיק לעדכן את הרשימה (${hhmm(closeMin)}). מעכשיו השינויים ידניים.\n\nהרשימה האחרונה:\n\n${renderTemplate(t)}`,
+        });
       } catch (error) {
         logger.error({ error }, 'Failed to close registration');
       }
-    }, msUntilClose);
-    logger.info({ time: `${warmH - 2}:${String(warmM).padStart(2, '0')}` }, 'Scheduled registration close (2h before warmup)');
+    }, msUntil(closeMin));
   }
+
+  logger.info({ warning: hhmm(warningMin), close: hhmm(closeMin) }, 'Scheduled game-day timers');
+}
+
+/** Re-arm the game-day timers after an admin changes the times (only on Saturday while registration is open). */
+export async function rescheduleGameDayTimers(): Promise<void> {
+  if (!storedGetSock) return;
+  const israelNow = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));
+  if (israelNow.getDay() !== 6) return;
+  const t = await loadTemplate();
+  if (!t.registrationOpen) return;
+  scheduleSaturdayTimers(storedGetSock, t.warmupTime);
 }
 
 export function setupScheduler(getSock: () => WASocket): void {
@@ -117,10 +166,11 @@ export function setupScheduler(getSock: () => WASocket): void {
         return;
       }
       const sock = getSock();
-      await sock.groupSettingUpdate(config.groupJids.players, 'not_announcement');
+      // Start collecting before the group opens: messages scheduled for 12:00:00 arrive at that very moment.
       const template = await loadTemplate();
       template.registrationOpen = true;
       await saveTemplate(template);
+      await sock.groupSettingUpdate(config.groupJids.players, 'not_announcement');
       logger.info('Opened Group 2 for registration');
     } catch (error) {
       logger.error({ error }, 'Failed to open Group 2');
@@ -135,10 +185,11 @@ export function setupScheduler(getSock: () => WASocket): void {
       const template = await loadTemplate();
       if (!template.firstApprovalDone) {
         const rendered = renderTemplate(template);
-        await sock.sendMessage(config.groupJids.managers, {
-          text: rendered,
+        const sent = await sock.sendMessage(config.groupJids.managers, {
+          text: rendered + '\n\nלאישור: תגובת 👍 על ההודעה הזו או "@בוט מאושר"',
         });
-        logger.info('Sent burst template to Group 1 for approval');
+        await savePendingApprovalMessageId(sent?.key?.id ?? null);
+        logger.info({ id: sent?.key?.id }, 'Sent burst template to Group 1 for approval');
       }
     } catch (error) {
       logger.error({ error }, 'Failed to process burst registrations');
