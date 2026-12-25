@@ -57,6 +57,7 @@ vi.mock('../bot/template.js', () => ({
 vi.mock('../bot/registry.js', () => ({
   updateRegistry: vi.fn(() => Promise.resolve()),
   lookupLid: vi.fn(() => Promise.resolve('')),
+  loadRegistry: vi.fn(() => Promise.resolve({})),
 }));
 
 vi.mock('../config/env.js', () => ({

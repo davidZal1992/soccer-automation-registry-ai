@@ -4,7 +4,9 @@ import { renderTemplate } from './template.js';
 import { addPlayerToTemplate, removePlayerFromTemplate, promoteFromWaitingList } from './admin.js';
 import { parseRegistrationMessages } from './claude.js';
 import { normalizeJid } from '../utils/helpers.js';
-import { updateRegistry } from './registry.js';
+import { updateRegistry, loadRegistry } from './registry.js';
+import { loadAdmins } from './state.js';
+import { nameTokens, namesMatch } from './nameMatch.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import type { CollectedMessage } from '../types.js';
@@ -70,6 +72,8 @@ export async function clearCollectedMessages(): Promise<void> {
   logger.info('Cleared collected messages buffer (bot going to sleep)');
 }
 
+const MAX_PARSE_ATTEMPTS = 3;
+
 export async function processCollectedMessages(
   sock: WASocket,
   options?: { skipGroup2?: boolean },
@@ -87,31 +91,142 @@ export async function processCollectedMessages(
   weekly.messagesCollected = [];
   await saveWeekly(weekly);
 
-  await processMessages(sock, messages, options);
+  const ok = await processMessages(sock, messages, options);
+  if (!ok) await requeueFailedMessages(sock, messages);
 }
 
+/** Claude failed: put the batch back (ahead of newer messages) so the next cycle retries it. */
+async function requeueFailedMessages(sock: WASocket, messages: CollectedMessage[]): Promise<void> {
+  const retry: CollectedMessage[] = [];
+  const dropped: CollectedMessage[] = [];
+  for (const m of messages) {
+    const attempts = (m.attempts ?? 0) + 1;
+    (attempts >= MAX_PARSE_ATTEMPTS ? dropped : retry).push({ ...m, attempts });
+  }
+  const weekly = await loadWeekly();
+  weekly.messagesCollected = [...retry, ...weekly.messagesCollected];
+  await saveWeekly(weekly);
+  logger.warn({ requeued: retry.length, dropped: dropped.length }, 'Registration parse failed — messages kept for retry');
+
+  if (dropped.length > 0) {
+    const lines = dropped.map(m => `• ${m.text}`).join('\n');
+    await sock.sendMessage(config.groupJids.managers, {
+      text: `⚠️ לא הצלחתי לעבד את ההודעות האלה מהקבוצה (תקלה זמנית). תעדכנו ידנית אם צריך:\n${lines}`,
+    }).catch(e => logger.error({ errMessage: (e as Error)?.message }, 'Failed to report dropped messages'));
+  }
+}
+
+const listSnapshot = (t: { slots: unknown; waitingList: unknown }) => JSON.stringify([t.slots, t.waitingList]);
+
+// Words that appear in cancel/registration messages but are not names.
+const NON_NAME_WORDS = new Set(
+  ['מבטל', 'מבטלת', 'ביטל', 'ביטלה', 'בטל', 'תבטל', 'תבטלו', 'לא', 'יכול', 'יכולה', 'מגיע', 'מגיעה', 'בא', 'באה', 'אני',
+    'אותי', 'תוריד', 'תורידו', 'את', 'המתנה', 'מהמתנה', 'בפנים', 'תרשום', 'תרשמו', 'השבוע', 'היום', 'סורי', 'מצטער', 'גם', 'הוא', 'היא']
+    .map(w => nameTokens(w)[0]),
+);
+
+/** Names (from the list, this week's map and the directory) that a cancel message may be talking about. */
+function otherPlayerMentioned(text: string, ownNames: string[], knownNames: string[]): string | null {
+  const ownTokens = new Set(ownNames.flatMap(n => nameTokens(n)));
+  const words = nameTokens(text).filter(w => w.length >= 3 && !NON_NAME_WORDS.has(w) && !ownTokens.has(w));
+  if (words.length === 0) return null;
+  for (const name of knownNames) {
+    const tokens = nameTokens(name);
+    if (tokens.length < 2) continue; // only full names — display names like "Bar" are too vague
+    if (tokens.some(t => t.length >= 3 && words.includes(t))) return name;
+  }
+  return null;
+}
+
+const HEBREW = /[֐-׿]/;
+
+/**
+ * True unless the sender is clearly registering someone else: they have a known full Hebrew name
+ * (admin entry or directory) and the registered name shares no word with any of them.
+ * Unknown senders (first-timers, English display names) count as registering themselves.
+ */
+function isSelfRegistration(name: string, senderNames: string[]): boolean {
+  const known = senderNames.filter(n => HEBREW.test(n) && nameTokens(n).length >= 2);
+  if (known.length === 0) return true;
+  const tokens = new Set(nameTokens(name));
+  return known.some(n => namesMatch(n, name) || nameTokens(n).some(t => tokens.has(t)));
+}
+
+/** Returns false when Claude could not parse the batch (caller keeps the messages for retry). */
 async function processMessages(
   sock: WASocket,
   messages: CollectedMessage[],
   options?: { skipGroup2?: boolean },
-): Promise<void> {
-  const actions = await parseRegistrationMessages(messages);
-  if (actions.length === 0) return;
+): Promise<boolean> {
+  const weeklyForPrompt = await loadWeekly();
+  const actions = await parseRegistrationMessages(messages, weeklyForPrompt.userIdMap);
+  if (actions === null) return false;
+  if (actions.length === 0) return true;
 
   const template = await loadTemplate();
   const weekly = await loadWeekly();
+  const before = listSnapshot(template);
+  const registry = await loadRegistry();
+  const admins = await loadAdmins();
+
+  const namesOfJid = (jid: string): string[] => [
+    ...Object.entries(registry).filter(([, id]) => normalizeJid(id) === jid).map(([n]) => n),
+    ...admins.filter(a => normalizeJid(a.userId) === jid).map(a => a.name),
+  ];
+  const knownNames = [
+    ...new Set([
+      ...template.slots.filter(Boolean).map(s => s!.name),
+      ...template.waitingList.map(w => w.name),
+      ...Object.values(weekly.userIdMap),
+      ...Object.keys(registry),
+    ]),
+  ];
 
   // Security: build set of actual sender JIDs from the message batch
   const senderJids = new Set(messages.map(m => normalizeJid(m.senderJid)));
+  const textsBySender = new Map<string, string[]>();
+  for (const m of messages) {
+    const jid = normalizeJid(m.senderJid);
+    textsBySender.set(jid, [...(textsBySender.get(jid) ?? []), m.text]);
+  }
 
   // Dedup: one action per userId
   const seen = new Set<string>();
   const promotedPlayers: { name: string; userId: string }[] = [];
+  const reports: { senderJid: string; text: string; name: string }[] = [];
+  const unclear: { senderJid: string; text: string }[] = [];
 
   for (const action of actions) {
     const normalizedId = normalizeJid(action.userId);
     if (seen.has(normalizedId)) continue;
     seen.add(normalizedId);
+
+    // A cancel whose text names another player ("וקסמן ביטל") is a report about that player, not the sender cancelling.
+    if (action.type === 'cancel' || action.type === 'cancel_waiting') {
+      const ownNames = [weekly.userIdMap[normalizedId], ...namesOfJid(normalizedId)].filter(Boolean) as string[];
+      const other = (textsBySender.get(normalizedId) ?? [])
+        .map(t => otherPlayerMentioned(t, ownNames, knownNames))
+        .find(Boolean);
+      if (other) {
+        logger.warn({ userId: normalizedId, other }, 'Cancel names another player — treating as third-party report');
+        action.type = 'third_party';
+        action.name = other;
+      }
+    }
+
+    if (action.type === 'unclear') {
+      // Only worth an admin's attention if the sender is actually on the list.
+      const onList = !!weekly.userIdMap[normalizedId]
+        || template.slots.some(p => p && normalizeJid(p.userId) === normalizedId)
+        || template.waitingList.some(p => normalizeJid(p.userId) === normalizedId);
+      if (onList) unclear.push({ senderJid: normalizedId, text: (textsBySender.get(normalizedId) ?? []).join(' / ') });
+      continue;
+    }
+
+    if (action.type === 'third_party') {
+      reports.push({ senderJid: normalizedId, text: (textsBySender.get(normalizedId) ?? []).join(' / '), name: action.name });
+      continue;
+    }
 
     if (action.type === 'register') {
       const name = action.name?.trim();
@@ -126,10 +241,20 @@ async function processMessages(
         continue;
       }
       weekly.userIdMap[normalizedId] = name;
-      await updateRegistry(name, normalizedId);
+      const self = isSelfRegistration(name, namesOfJid(normalizedId));
+      let slotUserId = normalizedId;
+      if (self) {
+        await updateRegistry(name, normalizedId);
+      } else {
+        // Registered on someone else's behalf: never record the sender's id under the other person's name,
+        // and tag the real person (if we know them) instead of the sender.
+        const real = registry[name] ? normalizeJid(registry[name]) : '';
+        slotUserId = real && real !== normalizedId ? real : '';
+        logger.info({ name, sender: normalizedId, slotUserId }, 'Registration on behalf of another player');
+      }
       addPlayerToTemplate(template, {
         name,
-        userId: normalizedId,
+        userId: slotUserId,
         isLaundry: false,
         isEquipment: false,
         isReserve: false,
@@ -144,10 +269,10 @@ async function processMessages(
       let waitIndex = template.waitingList.findIndex(
         w => normalizeJid(w.userId) === normalizedId,
       );
-      // Fallback: match by name (for overridden templates with empty userIds)
+      // Fallback: the name this sender registered (manual override, or registered on someone's behalf)
       if (waitIndex === -1 && weekly.userIdMap[normalizedId]) {
         const playerName = weekly.userIdMap[normalizedId];
-        waitIndex = template.waitingList.findIndex(w => !w.userId && w.name === playerName);
+        waitIndex = template.waitingList.findIndex(w => w.name === playerName);
       }
       if (waitIndex === -1) continue; // not in holding list, ignore
       template.waitingList.splice(waitIndex, 1);
@@ -160,24 +285,17 @@ async function processMessages(
       }
       // Check both weekly map and template directly (player may have been added via Group 1)
       const playerName = weekly.userIdMap[normalizedId];
-      const inWeekly = !!playerName;
       const inTemplate = template.slots.some(s => s && normalizeJid(s.userId) === normalizedId)
         || template.waitingList.some(w => normalizeJid(w.userId) === normalizedId);
-      // Fallback: check by name in template (for overridden templates with empty userIds)
-      const inTemplateByName = !inTemplate && playerName
-        ? template.slots.some(s => s && !s.userId && s.name === playerName)
-          || template.waitingList.some(w => !w.userId && w.name === playerName)
-        : false;
-      if (!inWeekly && !inTemplate && !inTemplateByName) continue;
       delete weekly.userIdMap[normalizedId];
       if (inTemplate) {
         const { promoted } = removePlayerFromTemplate(template, normalizedId);
         if (promoted?.userId) {
           promotedPlayers.push({ name: promoted.name, userId: promoted.userId });
         }
-      } else if (inTemplateByName && playerName) {
-        // Remove by name — find slot or waiting list entry
-        const slotIdx = template.slots.findIndex(s => s && !s.userId && s.name === playerName);
+      } else if (playerName) {
+        // Remove by the name this sender registered (override with empty id, or someone they registered)
+        const slotIdx = template.slots.findIndex(s => s && s.name === playerName);
         if (slotIdx !== -1) {
           template.slots[slotIdx] = null;
           const promoted = promoteFromWaitingList(template, slotIdx);
@@ -185,7 +303,7 @@ async function processMessages(
             promotedPlayers.push({ name: promoted.name, userId: promoted.userId });
           }
         } else {
-          const wIdx = template.waitingList.findIndex(w => !w.userId && w.name === playerName);
+          const wIdx = template.waitingList.findIndex(w => w.name === playerName);
           if (wIdx !== -1) template.waitingList.splice(wIdx, 1);
         }
       }
@@ -195,8 +313,24 @@ async function processMessages(
   await saveTemplate(template);
   await saveWeekly(weekly);
 
-  // Send template to Group 2 (unless skipped for admin approval flow)
-  if (!options?.skipGroup2) {
+  if (reports.length > 0) {
+    const lines = reports.map(r => `• ${weekly.userIdMap[r.senderJid] ?? namesOfJid(r.senderJid)[0] ?? 'מישהו'} כתב: "${r.text}"`);
+    await sock.sendMessage(config.groupJids.managers, {
+      text: `ℹ️ הודעות בקבוצה על שחקנים אחרים — לא שיניתי כלום, תעדכנו ידנית אם צריך:\n${lines.join('\n')}`,
+    }).catch(e => logger.error({ errMessage: (e as Error)?.message }, 'Failed to send third-party report'));
+  }
+
+  if (unclear.length > 0) {
+    const lines = unclear.map(u => `• ${weekly.userIdMap[u.senderJid] ?? namesOfJid(u.senderJid)[0] ?? 'מישהו'}: "${u.text}"`);
+    await sock.sendMessage(config.groupJids.managers, {
+      text: `⚠️ לא בטוח מה התכוונו — לא שיניתי כלום. אם זה ביטול, תעדכנו ידנית:\n${lines.join('\n')}`,
+    }).catch(e => logger.error({ errMessage: (e as Error)?.message }, 'Failed to send unclear report'));
+  }
+
+  const changed = listSnapshot(template) !== before;
+
+  // Send template to Group 2 only when the list really changed (unless skipped for admin approval flow)
+  if (changed && !options?.skipGroup2) {
     const rendered = renderTemplate(template);
     await sendTemplateToGroup2(sock, rendered);
 
@@ -211,5 +345,6 @@ async function processMessages(
     }
   }
 
-  logger.info({ actionCount: actions.length }, 'Processed registration messages');
+  logger.info({ actionCount: actions.length, changed, reports: reports.length, unclear: unclear.length }, 'Processed registration messages');
+  return true;
 }

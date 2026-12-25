@@ -156,3 +156,15 @@ export async function resetForNewWeek(): Promise<void> {
   await saveWeekly({ userIdMap: {}, messagesCollected: [] });
   await saveBotControl({ sleeping: false });
 }
+
+
+// Id of the Friday burst list the bot posted to the managers group for approval.
+// An admin reacting to that message (any emoji) approves it.
+export async function savePendingApprovalMessageId(id: string | null): Promise<void> {
+  await saveState('pending-approval.json', { id });
+}
+
+export async function loadPendingApprovalMessageId(): Promise<string | null> {
+  const s = await loadState<{ id: string | null }>('pending-approval.json', { id: null });
+  return s.id;
+}

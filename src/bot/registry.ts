@@ -32,6 +32,16 @@ export async function updateRegistry(name: string, lid: string): Promise<void> {
   await saveRegistry(registry);
 }
 
+// Remember a sender's WhatsApp display name -> id. Writes only when something changed.
+export async function learnName(name: string | undefined, lid: string): Promise<void> {
+  const clean = name?.trim();
+  if (!clean || !lid) return;
+  const registry = await loadRegistry();
+  if (registry[clean] === lid) return;
+  registry[clean] = lid;
+  await saveRegistry(registry);
+}
+
 export async function lookupLid(name: string): Promise<string | null> {
   const registry = await loadRegistry();
   return registry[name] ?? null;
