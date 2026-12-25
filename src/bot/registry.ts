@@ -1,7 +1,7 @@
 import { readFile, mkdir } from 'fs/promises';
 import writeFile from 'write-file-atomic';
 import { join } from 'path';
-import { normalizeHebrewName } from './nameMatch.js';
+import { sameDirectoryName } from './nameMatch.js';
 import { stripInvisible, normalizeJid } from '../utils/helpers.js';
 
 const DATA_DIR = './data';
@@ -50,11 +50,10 @@ export async function learnName(
 ): Promise<void> {
   const clean = cleanDisplayName(name);
   if (!clean || !lid) return;
-  const key = normalizeHebrewName(clean); // the loosest form any reader of the directory compares by
-  const owners = knownPeople.filter(p => normalizeHebrewName(p.name) === key);
+  const owners = knownPeople.filter(p => sameDirectoryName(p.name, clean));
   if (owners.some(p => normalizeJid(p.userId) !== lid)) return;
   const registry = await loadRegistry();
-  const takenByOthers = Object.keys(registry).filter(n => normalizeHebrewName(n) === key && normalizeJid(registry[n]) !== lid);
+  const takenByOthers = Object.keys(registry).filter(n => sameDirectoryName(n, clean) && normalizeJid(registry[n]) !== lid);
   if (takenByOthers.length > 0 && owners.length === 0) return;
   if (takenByOthers.length === 0 && Object.hasOwn(registry, clean)) return;
   for (const n of takenByOthers) delete registry[n];
@@ -74,8 +73,7 @@ export async function bulkUpdateFromParticipants(
   let changed = false;
   for (const p of participants) {
     const clean = cleanDisplayName(p.notify);
-    const key = normalizeHebrewName(clean);
-    if (clean && !Object.keys(registry).some(n => normalizeHebrewName(n) === key)) {
+    if (clean && !Object.keys(registry).some(n => sameDirectoryName(n, clean))) {
       registry[clean] = p.id;
       changed = true;
     }

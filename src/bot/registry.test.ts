@@ -45,4 +45,10 @@ describe('learnName: display names are chosen by the sender, so they are only hi
     await learnName('גרי כוכבי', 'gary@lid', [{ name: 'גרי כוכבי', userId: 'gary@lid' }]);
     expect(JSON.parse(file)).toEqual({ 'גרי כוכבי': 'gary@lid', Dana: 'dana@lid' });
   });
+
+  it.each(['משה כה-ן', 'משה כה.ן', 'משה כה,ן', 'מ״שה כהן'])('punctuation inside a word does not make %s a new name', async variant => {
+    await learnName(variant, 'evil@lid');
+    await learnName(variant.replace('משה', 'רון').replace('מ״שה', 'רון'), 'evil@lid', [{ name: 'רון כהן', userId: 'ron@lid' }]);
+    expect(JSON.parse(file)).toEqual({ 'משה כהן': 'moshe@lid' });
+  });
 });

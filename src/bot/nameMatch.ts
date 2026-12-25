@@ -71,3 +71,15 @@ export function couldBeSamePerson(a: string, b: string): boolean {
   const [short, long] = [nameTokens(a), nameTokens(b)].sort((x, y) => x.length - y.length);
   return short.length > 0 && short.every(s => long.some(l => withinOneEdit(s, l)));
 }
+
+// Loose name key: ignore geresh/quotes/punctuation and extra spaces, so "ג׳רי כוכבי" matches "גרי כוכבי".
+export function nameKey(name: string): string {
+  return name.replace(/[׳'`"״.,\-]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+/** Could any reader of the name directory treat these as one name? Readers compare by either key, so check both. */
+export function sameDirectoryName(a: string, b: string): boolean {
+  return normalizeHebrewName(a) === normalizeHebrewName(b)
+    || nameKey(a) === nameKey(b)
+    || normalizeHebrewName(nameKey(a)) === normalizeHebrewName(nameKey(b));
+}

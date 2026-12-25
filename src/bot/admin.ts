@@ -3,15 +3,12 @@ import type { AdminCommand, PlayerSlot, TemplateState } from '../types.js';
 import { loadTemplate, saveTemplate, loadAdmins, saveAdmins, loadRotation } from './state.js';
 import { renderTemplate } from './template.js';
 import { lookupLid, loadRegistry } from './registry.js';
-import { namesMatch, nameMatchesPartially } from './nameMatch.js';
+import { nameKey, namesMatch, nameMatchesPartially } from './nameMatch.js';
 import { normalizeJid, stripInvisible } from '../utils/helpers.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 
-// Loose name key: ignore geresh/quotes/punctuation and extra spaces, so "ג׳רי כוכבי" matches "גרי כוכבי".
-export function nameKey(name: string): string {
-  return name.replace(/[׳'`"״.,\-]/g, '').replace(/\s+/g, ' ').trim();
-}
+export { nameKey };
 
 // Resolve a typed name to a known person: admins first, then the group-participant registry.
 // Exact (loose) match wins; otherwise a unique prefix match (e.g. first name only).
