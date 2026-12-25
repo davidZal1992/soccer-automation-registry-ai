@@ -4,6 +4,7 @@ export interface PlayerSlot {
   isLaundry: boolean;
   isEquipment: boolean;
   isReserve: boolean;
+  registeredBy?: string; // sender whose message created this entry; only they can correct it by editing
 }
 
 export interface TemplateState {
@@ -29,6 +30,8 @@ export interface BotControlState {
 export interface WeeklyState {
   userIdMap: Record<string, string>; // userId -> name
   messagesCollected: CollectedMessage[];
+  // userId -> ids of the messages that registered them. Editing one of these later corrects the name on the list.
+  registeredMsgIds?: Record<string, string[]>;
 }
 
 export interface CollectedMessage {
@@ -36,6 +39,7 @@ export interface CollectedMessage {
   senderJid: string;
   text: string;
   timestamp: number;
+  edited?: boolean; // the newest text of a message that was already processed (or skipped) with its old text
   attempts?: number; // failed parse attempts — the message is retried until MAX_PARSE_ATTEMPTS
 }
 

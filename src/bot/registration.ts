@@ -11,6 +11,15 @@ import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import type { CollectedMessage } from '../types.js';
 
+// weekly.json is read, changed and written back. When messages arrive together (12:00 burst) those steps
+// overlapped and the last write erased the others, so every change goes through this queue.
+let weeklyQueue: Promise<unknown> = Promise.resolve();
+function withWeekly<T>(fn: () => Promise<T>): Promise<T> {
+  const run = weeklyQueue.then(fn);
+  weeklyQueue = run.catch(() => {});
+  return run;
+}
+
 // Track last bot message in Group 2 for delete-before-repost
 let lastGroup2MsgKey: proto.IMessageKey | null = null;
 
@@ -35,40 +44,61 @@ export async function collectRegistrationMessage(
   senderJid: string,
   text: string,
 ): Promise<void> {
-  const weekly = await loadWeekly();
-  weekly.messagesCollected.push({
-    msgId,
-    senderJid: normalizeJid(senderJid),
-    text,
-    timestamp: Date.now(),
+  await withWeekly(async () => {
+    const weekly = await loadWeekly();
+    weekly.messagesCollected.push({
+      msgId,
+      senderJid: normalizeJid(senderJid),
+      text,
+      timestamp: Date.now(),
+    });
+    await saveWeekly(weekly);
   });
-  await saveWeekly(weekly);
 }
 
 export async function removeCollectedMessage(msgId: string): Promise<void> {
-  const weekly = await loadWeekly();
-  const idx = weekly.messagesCollected.findIndex(m => m.msgId === msgId);
-  if (idx !== -1) {
-    weekly.messagesCollected.splice(idx, 1);
-    await saveWeekly(weekly);
-    logger.debug({ msgId }, 'Removed deleted message from collected buffer');
-  }
+  await withWeekly(async () => {
+    const weekly = await loadWeekly();
+    const idx = weekly.messagesCollected.findIndex(m => m.msgId === msgId);
+    if (idx !== -1) {
+      weekly.messagesCollected.splice(idx, 1);
+      await saveWeekly(weekly);
+      logger.debug({ msgId }, 'Removed deleted message from collected buffer');
+    }
+  });
 }
 
-export async function editCollectedMessage(msgId: string, newText: string): Promise<void> {
-  const weekly = await loadWeekly();
-  const msg = weekly.messagesCollected.find(m => m.msgId === msgId);
-  if (msg) {
-    msg.text = newText;
+/**
+ * The newest text of a message always wins. Still waiting: replace its text, keeping its place in line.
+ * Already processed: queue the new text. It can correct or cancel an existing registration, but not create one —
+ * a player whose message had no name when it was processed missed their chance and has to send a new message.
+ */
+export async function editCollectedMessage(msgId: string, senderJid: string, newText: string): Promise<void> {
+  await withWeekly(async () => {
+    const sender = normalizeJid(senderJid);
+    const weekly = await loadWeekly();
+    const msg = weekly.messagesCollected.find(m => m.msgId === msgId);
+    if (msg && msg.senderJid !== sender) {
+      logger.warn({ msgId, sender }, 'Ignored edit — not the author of the message');
+      return;
+    }
+    if (msg) {
+      msg.text = newText;
+      delete msg.attempts;
+    } else {
+      weekly.messagesCollected.push({ msgId, senderJid: sender, text: newText, timestamp: Date.now(), edited: true });
+    }
     await saveWeekly(weekly);
-    logger.debug({ msgId, newText: newText.substring(0, 50) }, 'Updated edited message in collected buffer');
-  }
+    logger.info({ msgId, sender, queued: !msg, newText: newText.substring(0, 50) }, 'Message edited — using the new text');
+  });
 }
 
 export async function clearCollectedMessages(): Promise<void> {
-  const weekly = await loadWeekly();
-  weekly.messagesCollected = [];
-  await saveWeekly(weekly);
+  await withWeekly(async () => {
+    const weekly = await loadWeekly();
+    weekly.messagesCollected = [];
+    await saveWeekly(weekly);
+  });
   logger.info('Cleared collected messages buffer (bot going to sleep)');
 }
 
@@ -84,12 +114,13 @@ export async function processCollectedMessages(
     return;
   }
 
-  const weekly = await loadWeekly();
-  if (weekly.messagesCollected.length === 0) return;
-
-  const messages = [...weekly.messagesCollected];
-  weekly.messagesCollected = [];
-  await saveWeekly(weekly);
+  const messages = await withWeekly(async () => {
+    const weekly = await loadWeekly();
+    const collected = weekly.messagesCollected;
+    if (collected.length > 0) await saveWeekly({ ...weekly, messagesCollected: [] });
+    return collected;
+  });
+  if (messages.length === 0) return;
 
   const ok = await processMessages(sock, messages, options);
   if (!ok) await requeueFailedMessages(sock, messages);
@@ -103,9 +134,18 @@ async function requeueFailedMessages(sock: WASocket, messages: CollectedMessage[
     const attempts = (m.attempts ?? 0) + 1;
     (attempts >= MAX_PARSE_ATTEMPTS ? dropped : retry).push({ ...m, attempts });
   }
-  const weekly = await loadWeekly();
-  weekly.messagesCollected = [...retry, ...weekly.messagesCollected];
-  await saveWeekly(weekly);
+  await withWeekly(async () => {
+    const weekly = await loadWeekly();
+    // Edited while Claude was failing: the newer text is already in the buffer — don't bring the old one back.
+    const newer = new Map(weekly.messagesCollected.map(m => [m.msgId, m]));
+    const kept = retry.map(m => {
+      const edit = newer.get(m.msgId);
+      return edit ? { ...m, text: edit.text } : m;
+    });
+    const keptIds = new Set(kept.map(m => m.msgId));
+    weekly.messagesCollected = [...kept, ...weekly.messagesCollected.filter(m => !keptIds.has(m.msgId))];
+    await saveWeekly(weekly);
+  });
   logger.warn({ requeued: retry.length, dropped: dropped.length }, 'Registration parse failed — messages kept for retry');
 
   if (dropped.length > 0) {
@@ -155,10 +195,21 @@ function isSelfRegistration(name: string, senderNames: string[]): boolean {
 /** Returns false when Claude could not parse the batch (caller keeps the messages for retry). */
 async function processMessages(
   sock: WASocket,
-  messages: CollectedMessage[],
+  collected: CollectedMessage[],
   options?: { skipGroup2?: boolean },
 ): Promise<boolean> {
   const weeklyForPrompt = await loadWeekly();
+  const current = await loadTemplate();
+  const listed = new Set([
+    ...Object.keys(weeklyForPrompt.userIdMap),
+    ...[...current.slots, ...current.waitingList].filter(p => p?.userId).map(p => normalizeJid(p!.userId)),
+  ]);
+  // Late edits count only for players already on the list
+  const messages = collected.filter(m => !m.edited || listed.has(normalizeJid(m.senderJid)));
+  if (messages.length < collected.length) {
+    logger.info({ ignored: collected.length - messages.length }, 'Ignored late edits from players who are not registered');
+  }
+  if (messages.length === 0) return true;
   const actions = await parseRegistrationMessages(messages, weeklyForPrompt.userIdMap);
   if (actions === null) return false;
   if (actions.length === 0) return true;
@@ -185,10 +236,22 @@ async function processMessages(
   // Security: build set of actual sender JIDs from the message batch
   const senderJids = new Set(messages.map(m => normalizeJid(m.senderJid)));
   const textsBySender = new Map<string, string[]>();
+  const msgIdsBySender = new Map<string, string[]>();
   for (const m of messages) {
     const jid = normalizeJid(m.senderJid);
     textsBySender.set(jid, [...(textsBySender.get(jid) ?? []), m.text]);
+    msgIdsBySender.set(jid, [...(msgIdsBySender.get(jid) ?? []), m.msgId]);
   }
+
+  // Senders who edited the very message that registered them
+  const registeredMsgIds = (weekly.registeredMsgIds ??= {});
+  const correctedRegistration = new Set(
+    messages
+      .filter(m => m.edited && registeredMsgIds[normalizeJid(m.senderJid)]?.includes(m.msgId))
+      .map(m => normalizeJid(m.senderJid)),
+  );
+
+  const sentNewMessage = new Set(messages.filter(m => !m.edited).map(m => normalizeJid(m.senderJid)));
 
   // Dedup: one action per userId
   const seen = new Set<string>();
@@ -231,8 +294,22 @@ async function processMessages(
     if (action.type === 'register') {
       const name = action.name?.trim();
       if (!name || name.split(/\s+/).length < 2) continue;
-      // Skip if already registered by userId
-      if (weekly.userIdMap[normalizedId]) continue;
+      if (!senderJids.has(normalizedId)) {
+        logger.warn({ actionUserId: normalizedId }, 'Blocked register — userId is not an actual sender');
+        continue;
+      }
+      // Skip if already registered by userId — unless they edited that registration, which corrects the name
+      const previousName = weekly.userIdMap[normalizedId];
+      if (!previousName && !sentNewMessage.has(normalizedId)) continue; // a late edit never creates a registration
+      if (previousName && (previousName === name || !correctedRegistration.has(normalizedId))) continue;
+      const existing = previousName
+        ? [...template.slots, ...template.waitingList].find(p => p?.name === previousName
+          && (p.registeredBy ? p.registeredBy === normalizedId : !p.userId || normalizeJid(p.userId) === normalizedId))
+        : undefined;
+      if (previousName && !existing) {
+        logger.info({ previousName, name, userId: normalizedId }, 'Ignored edit — the entry was removed or now belongs to someone else');
+        continue;
+      }
       // Skip if this name is already in the template (different person, same name)
       const nameExists = template.slots.some(s => s && s.name === name)
         || template.waitingList.some(w => w.name === name);
@@ -252,12 +329,20 @@ async function processMessages(
         slotUserId = real && real !== normalizedId ? real : '';
         logger.info({ name, sender: normalizedId, slotUserId }, 'Registration on behalf of another player');
       }
+      registeredMsgIds[normalizedId] = msgIdsBySender.get(normalizedId) ?? [];
+      if (existing) {
+        existing.name = name; // same place in the list, same roles
+        existing.userId = slotUserId;
+        logger.info({ previousName, name, userId: normalizedId }, 'Corrected name after edit');
+        continue;
+      }
       addPlayerToTemplate(template, {
         name,
         userId: slotUserId,
         isLaundry: false,
         isEquipment: false,
         isReserve: false,
+        registeredBy: normalizedId,
       });
     } else if (action.type === 'cancel_waiting') {
       // Security: only allow cancellation if the userId was an actual sender in this batch
@@ -277,6 +362,7 @@ async function processMessages(
       if (waitIndex === -1) continue; // not in holding list, ignore
       template.waitingList.splice(waitIndex, 1);
       delete weekly.userIdMap[normalizedId];
+      delete registeredMsgIds[normalizedId];
     } else if (action.type === 'cancel') {
       // Security: only allow cancellation if the userId was an actual sender in this batch
       if (!senderJids.has(normalizedId)) {
@@ -288,6 +374,7 @@ async function processMessages(
       const inTemplate = template.slots.some(s => s && normalizeJid(s.userId) === normalizedId)
         || template.waitingList.some(w => normalizeJid(w.userId) === normalizedId);
       delete weekly.userIdMap[normalizedId];
+      delete registeredMsgIds[normalizedId];
       if (inTemplate) {
         const { promoted } = removePlayerFromTemplate(template, normalizedId);
         if (promoted?.userId) {
@@ -311,7 +398,8 @@ async function processMessages(
   }
 
   await saveTemplate(template);
-  await saveWeekly(weekly);
+  // Messages that arrived meanwhile are on disk only — keep them.
+  await withWeekly(async () => saveWeekly({ ...weekly, messagesCollected: (await loadWeekly()).messagesCollected }));
 
   if (reports.length > 0) {
     const lines = reports.map(r => `• ${weekly.userIdMap[r.senderJid] ?? namesOfJid(r.senderJid)[0] ?? 'מישהו'} כתב: "${r.text}"`);

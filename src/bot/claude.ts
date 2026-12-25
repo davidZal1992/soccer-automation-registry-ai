@@ -27,6 +27,7 @@ Rules:
 - If a message might be about the sender's own participation but the meaning is not clear (e.g. "מחקתי בטעות", "אולי", "נראה", "תבדקו אותי", a question, a joke), return type "unclear" — a human admin will check it. When in doubt between "cancel" and "unclear", choose "unclear".
 - IMPORTANT: "מבטל המתנה" or "מבטל מהמתנה" means cancelling from the WAITING/HOLDING list specifically. Use type "cancel_waiting" for this. This is different from a regular cancellation.
 - For cancellation, you do NOT need a name — just return type "cancel" or "cancel_waiting" with the sender's userId.
+- A message marked "(edited)" is the sender's corrected text and replaces what they wrote before. If it contains a full name, return "register" with that exact name, even if the sender is already registered under another name.
 - Ignore messages that are not about registration or cancellation.
 - If you cannot determine a full name for registration, skip that message.
 
@@ -47,6 +48,10 @@ Example output:
 
 If no actions found, return an empty array: []`;
 
+/** Players' text on one line and without square brackets: "[id]:" marks the sender, and only we may write it. */
+const plain = (text: string) =>
+  text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ').replace(/\[/g, '(').replace(/\]/g, ')');
+
 /**
  * Returns the parsed actions, or null when Claude could not be reached / answered garbage,
  * so the caller can keep the messages and retry instead of losing them.
@@ -60,7 +65,7 @@ export async function parseRegistrationMessages(
   const userMessages = messages
     .map(m => {
       const own = registeredNames[m.senderJid];
-      return `[${m.senderJid}]${own ? ` (registered as: ${own})` : ''}: ${m.text}`;
+      return `[${m.senderJid}]${own ? ` (registered as: ${plain(own)})` : ''}${m.edited ? ' (edited)' : ''}: ${plain(m.text)}`;
     })
     .join('\n');
 

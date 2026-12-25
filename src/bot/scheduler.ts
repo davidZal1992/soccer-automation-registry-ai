@@ -166,10 +166,11 @@ export function setupScheduler(getSock: () => WASocket): void {
         return;
       }
       const sock = getSock();
-      await sock.groupSettingUpdate(config.groupJids.players, 'not_announcement');
+      // Start collecting before the group opens: messages scheduled for 12:00:00 arrive at that very moment.
       const template = await loadTemplate();
       template.registrationOpen = true;
       await saveTemplate(template);
+      await sock.groupSettingUpdate(config.groupJids.players, 'not_announcement');
       logger.info('Opened Group 2 for registration');
     } catch (error) {
       logger.error({ error }, 'Failed to open Group 2');

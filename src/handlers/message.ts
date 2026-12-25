@@ -14,24 +14,6 @@ import {
 import { logger } from '../utils/logger.js';
 import { learnName } from '../bot/registry.js';
 
-/**
- * WhatsApp message edits arrive as a new messages.upsert event (not messages.update).
- * They carry a protocolMessage with type=14 (MESSAGE_EDIT) that contains the original
- * message key and the new text content.
- */
-function getEditInfo(msg: WAMessage): { originalId: string; newText: string } | null {
-  const proto = msg.message?.protocolMessage;
-  // type 14 = MESSAGE_EDIT
-  if (proto && (proto.type as number) === 14 && proto.key?.id) {
-    const newText =
-      proto.editedMessage?.conversation ||
-      proto.editedMessage?.extendedTextMessage?.text ||
-      '';
-    if (newText) return { originalId: proto.key.id, newText };
-  }
-  return null;
-}
-
 function getMentionedJids(msg: WAMessage, botJid: string, botLid?: string): string[] {
   const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
   const normalizedBot = normalizeJid(botJid);
@@ -88,14 +70,12 @@ export function handleMessagesUpsert(sock: WASocket) {
           await learnName((msg as any).pushName, senderJid).catch(err => logger.warn({ err }, 'learnName failed'));
         }
 
-        // Detect WhatsApp edits — come as messages.upsert with protocolMessage type 14,
-        // NOT via messages.update. Handle them before the text check.
-        const editInfo = getEditInfo(msg);
-        if (editInfo) {
-          logger.debug({ chatJid, originalId: editInfo.originalId, newText: editInfo.newText.substring(0, 50) }, 'Edit event detected');
-          if (chatJid === config.groupJids.players) {
-            await editCollectedMessage(editInfo.originalId, editInfo.newText);
-          }
+        // Edits: Baileys reports them (plain and encrypted) on messages.update — see handleMessagesUpdate.
+        if (msg.message?.protocolMessage) continue;
+
+        // A scheduled message arrives early and locked. Baileys delivers it again, readable, at its scheduled time.
+        if (msg.message?.conditionalRevealMessage) {
+          logger.info({ chatJid, senderJid }, 'Scheduled message received — waiting for its scheduled time');
           continue;
         }
 
@@ -329,22 +309,28 @@ export function handleMessagesDelete() {
   };
 }
 
-export function handleMessagesUpdate() {
+export function handleMessagesUpdate(sock: WASocket) {
   return async (updates: WAMessageUpdate[]) => {
-    for (const update of updates) {
-      const key = update.key;
-      if (!key.id || key.remoteJid !== config.groupJids.players) continue;
+    for (const { key, update } of updates) {
+      try {
+        if (!key.id || key.fromMe || key.remoteJid !== config.groupJids.players) continue;
 
-      const editedMsg = update.update?.message;
-      if (!editedMsg) continue;
+        const edited = update?.message?.editedMessage?.message;
+        if (!edited) continue; // receipts, stars and other updates
 
-      const newText =
-        editedMsg.conversation ||
-        editedMsg.extendedTextMessage?.text ||
-        '';
-      if (!newText) continue;
+        const msg = { key, message: edited } as WAMessage;
+        const newText = getMessageText(msg).trim();
+        if (!newText) continue;
 
-      await editCollectedMessage(key.id, newText);
+        // Same rules as a new message (handleGroup2Message)
+        if (isBotMentioned(msg, sock.user?.id || '', sock.user?.lid)) continue;
+        if ((await loadBotControl()).sleeping) continue;
+        if (!(await loadTemplate()).registrationOpen) continue;
+
+        await editCollectedMessage(key.id, getSenderJid(msg), newText);
+      } catch (error) {
+        logger.error({ error, msgKey: key }, 'Error processing edit');
+      }
     }
   };
 }
