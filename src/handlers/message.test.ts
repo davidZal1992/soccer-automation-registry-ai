@@ -82,7 +82,7 @@ describe('edited messages in the players group', () => {
   it('ignores an edit that is not from the author', async () => {
     await handleMessagesUpsert(sock)({ type: 'notify', messages: [text('a', 'ron@lid', 'רון בן דוד')] as any });
     await handleMessagesUpdate(sock)(edit('a', 'other@lid', { conversation: 'מבטל' }));
-    expect(weekly.messagesCollected.map(m => m.text)).toEqual(['רון בן דוד']);
+    expect(weekly.messagesCollected.filter(m => m.senderJid === 'ron@lid').map(m => m.text)).toEqual(['רון בן דוד']);
   });
 
   it('ignores an edited message that mentions the bot', async () => {

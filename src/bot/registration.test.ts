@@ -562,6 +562,25 @@ describe('edits of a message that already registered a name', () => {
     expect(mockWeekly.messagesCollected).toMatchObject([{ msgId: 'q', text: 'רון בן דוד' }]);
   });
 
+  it('never takes the text of an edit by another sender when a failed batch is retried', async () => {
+    mockWeekly = makeWeekly();
+    await collectRegistrationMessage('q', USER_JID, 'רון בן דוד');
+    vi.mocked(parseRegistrationMessages).mockImplementationOnce(async () => {
+      await editCollectedMessage('q', 'intruder', 'מבטל');
+      return null;
+    });
+    await processCollectedMessages(mockSock);
+    expect(mockWeekly.messagesCollected.filter(m => m.senderJid === USER_JID)).toMatchObject([{ msgId: 'q', text: 'רון בן דוד' }]);
+  });
+
+  it('accepts the author\'s edit even if someone else used the same message id', async () => {
+    mockWeekly = makeWeekly();
+    await collectRegistrationMessage('q', 'intruder', 'שלום');
+    await collectRegistrationMessage('q', USER_JID, 'רון');
+    await editCollectedMessage('q', USER_JID, 'רון בן דוד');
+    expect(mockWeekly.messagesCollected.map(m => m.text)).toEqual(['שלום', 'רון בן דוד']);
+  });
+
   it('keeps a message that arrives while the batch is being processed', async () => {
     mockWeekly = makeWeekly();
     await collectRegistrationMessage('q', USER_JID, 'רון בן דוד');

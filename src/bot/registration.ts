@@ -77,11 +77,7 @@ export async function editCollectedMessage(msgId: string, senderJid: string, new
   await withWeekly(async () => {
     const sender = normalizeJid(senderJid);
     const weekly = await loadWeekly();
-    const msg = weekly.messagesCollected.find(m => m.msgId === msgId);
-    if (msg && msg.senderJid !== sender) {
-      logger.warn({ msgId, sender }, 'Ignored edit — not the author of the message');
-      return;
-    }
+    const msg = weekly.messagesCollected.find(m => m.msgId === msgId && m.senderJid === sender); // only the author can edit
     if (msg) {
       msg.text = newText;
       delete msg.attempts;
@@ -137,13 +133,14 @@ async function requeueFailedMessages(sock: WASocket, messages: CollectedMessage[
   await withWeekly(async () => {
     const weekly = await loadWeekly();
     // Edited while Claude was failing: the newer text is already in the buffer — don't bring the old one back.
-    const newer = new Map(weekly.messagesCollected.map(m => [m.msgId, m]));
+    const idOf = (m: CollectedMessage) => `${m.senderJid}|${m.msgId}`; // ids are chosen by the sender's phone
+    const newer = new Map(weekly.messagesCollected.map(m => [idOf(m), m]));
     const kept = retry.map(m => {
-      const edit = newer.get(m.msgId);
+      const edit = newer.get(idOf(m));
       return edit ? { ...m, text: edit.text } : m;
     });
-    const keptIds = new Set(kept.map(m => m.msgId));
-    weekly.messagesCollected = [...kept, ...weekly.messagesCollected.filter(m => !keptIds.has(m.msgId))];
+    const keptIds = new Set(kept.map(idOf));
+    weekly.messagesCollected = [...kept, ...weekly.messagesCollected.filter(m => !keptIds.has(idOf(m)))];
     await saveWeekly(weekly);
   });
   logger.warn({ requeued: retry.length, dropped: dropped.length }, 'Registration parse failed — messages kept for retry');
