@@ -172,7 +172,7 @@ export function promoteFromWaitingList(
 }
 
 // A pasted list / approval / reset republishes the whole list — no per-player tags for those.
-const NO_ANNOUNCE_COMMANDS = new Set<AdminCommand['type']>(['override_template', 'approve', 'approve_with_override', 'reset_list']);
+const NO_ANNOUNCE_COMMANDS = new Set<AdminCommand['type']>(['override_template', 'approve', 'reset_list']);
 
 /**
  * Tag, in the players group, the people who moved from the waiting list into the game as the NET
@@ -555,21 +555,6 @@ export async function executeAdminCommand(
       await sock.sendMessage(config.groupJids.players, { text: approvedRendered });
       await sock.sendMessage(chatJid, { text: 'רשימה אושרה ונשלחה לקבוצה ✅' });
       logger.info({ command: command.type, sender: senderJid }, 'Admin approved template');
-      return;
-    }
-
-    case 'approve_with_override': {
-      const approvedParsed = await parseOverrideTemplate(command.rawText, template);
-      if (approvedParsed) {
-        template.slots = approvedParsed.slots;
-        template.waitingList = approvedParsed.waitingList;
-      }
-      template.firstApprovalDone = true;
-      await saveTemplate(template);
-      const overrideRendered = renderTemplate(template);
-      await sock.sendMessage(config.groupJids.players, { text: overrideRendered });
-      await sock.sendMessage(chatJid, { text: 'רשימה עודכנה, אושרה ונשלחה לקבוצה ✅' });
-      logger.info({ command: command.type, sender: senderJid }, 'Admin approved template with override');
       return;
     }
 

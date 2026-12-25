@@ -66,5 +66,4 @@ export type AdminCommand =
   | { type: 'replace_player'; outName: string; inName: string }
   | { type: 'override_template'; rawText: string }
   | { type: 'approve' }
-  | { type: 'approve_with_override'; rawText: string }
   | { type: 'reset_list' };

@@ -12,6 +12,7 @@ import {
   clearCollectedMessages,
 } from '../bot/registration.js';
 import { logger } from '../utils/logger.js';
+import { APPROVE_EMOJI, normalizeEmoji } from '../teams/format.js';
 import { learnName } from '../bot/registry.js';
 import { loadPlayerCache } from '../teams/playerCache.js';
 import { handleTeamsReaction } from '../teams/flow.js';
@@ -122,15 +123,15 @@ export function handleMessagesUpsert(sock: WASocket) {
           continue;
         }
 
-        // Emoji approval: an admin reacting to the 12:05 approval message approves the list.
+        // An admin's 👍 on the 12:05 approval message approves the list.
         const reaction = msg.message?.reactionMessage;
         if (reaction && chatJid === config.groupJids.managers) {
-          // Team generation (⚽ / 👍 / 🔄) on the flow's own messages
+          // 👍 on the team flow's own messages
           if (await handleTeamsReaction(teamsFlowDeps(sock), { targetId: reaction.key?.id, emoji: reaction.text, senderJid })) {
             continue;
           }
           const pendingId = await loadPendingApprovalMessageId();
-          if (reaction.text && pendingId && reaction.key?.id === pendingId && (await isAdmin(senderJid))) {
+          if (normalizeEmoji(reaction.text) === APPROVE_EMOJI && pendingId && reaction.key?.id === pendingId && (await isAdmin(senderJid))) {
             const template = await loadTemplate();
             if (!template.firstApprovalDone) {
               logger.info({ senderJid, emoji: reaction.text }, 'Approved by emoji reaction');
@@ -218,23 +219,13 @@ async function handleGroup1Message(
     return;
   }
 
-  // Approval detection — simple string match, no LLM needed
+  // The weekly list is approved only by 👍 on the approval message — text never approves.
   if (isApprovalMessage(commandText)) {
-    const template = await loadTemplate();
-    if (!template.firstApprovalDone) {
-      // Check if it also has a numbered list (override + approve)
-      if (OVERRIDE_PATTERN.test(commandText)) {
-        logger.info('Approval with override detected');
-        await executeAdminCommand(sock, msg, { type: 'approve_with_override', rawText: commandText }, senderJid);
-      } else {
-        logger.info('Simple approval detected');
-        await executeAdminCommand(sock, msg, { type: 'approve' }, senderJid);
-      }
-      return;
-    } else {
-      await sock.sendMessage(msg.key.remoteJid!, { text: 'כבר אושר' });
-      return;
-    }
+    const { firstApprovalDone } = await loadTemplate();
+    await sock.sendMessage(msg.key.remoteJid!, {
+      text: firstApprovalDone ? 'הרשימה כבר אושרה' : `אישור הוא רק בתגובת ${APPROVE_EMOJI} על הודעת הרשימה`,
+    });
+    return;
   }
 
   logger.info({ commandText }, 'Parsing admin command with LLM');

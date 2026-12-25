@@ -178,7 +178,7 @@ export async function resetForNewWeek(): Promise<void> {
 
 
 // Id of the Friday burst list the bot posted to the managers group for approval.
-// An admin reacting to that message (any emoji) approves it.
+// An admin reacting 👍 to that message approves it.
 export async function savePendingApprovalMessageId(id: string | null): Promise<void> {
   await saveState('pending-approval.json', { id });
 }

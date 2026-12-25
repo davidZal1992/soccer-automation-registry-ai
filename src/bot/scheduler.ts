@@ -202,7 +202,7 @@ export function setupScheduler(getSock: () => WASocket): void {
       if (!template.firstApprovalDone) {
         const rendered = renderTemplate(template);
         const sent = await sock.sendMessage(config.groupJids.managers, {
-          text: rendered + '\n\nלאישור: תגובת 👍 על ההודעה הזו או "@בוט מאושר"',
+          text: rendered + '\n\nלאישור: תגובת 👍 על ההודעה הזו',
         });
         await savePendingApprovalMessageId(sent?.key?.id ?? null);
         logger.info({ id: sent?.key?.id }, 'Sent burst template to Group 1 for approval');

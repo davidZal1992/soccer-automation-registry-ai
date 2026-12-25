@@ -74,8 +74,9 @@ export function isAdminCommandWindowOpen(): boolean {
 }
 
 
+/** A message that is nothing but "approved" / "not approved". */
 export function isApprovalMessage(text: string): boolean {
-  return /מאושר|אני מאשר|אישור/.test(text);
+  return /^(לא\s+)?(אני\s+)?(לא\s+)?(מאשרת?|מאושר(ת)?|אישור)[!.\s]*$/.test(text.trim());
 }
 
 export function parseTimeString(text: string): string | null {
