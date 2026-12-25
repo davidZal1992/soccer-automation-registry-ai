@@ -32,4 +32,17 @@ describe('learnName: display names are chosen by the sender, so they are only hi
     expect(cleanDisplayName('א'.repeat(200))).toHaveLength(40);
     expect(cleanDisplayName('⚽🔥')).toBe('');
   });
+
+  it('a spelling variant of a taken name is refused too', async () => {
+    file = JSON.stringify({ 'אדם שושן': 'adam@lid' });
+    await learnName('אדם שוושן', 'evil@lid');
+    await learnName("ג'רי כוכבי", 'evil@lid', [{ name: 'גרי כוכבי', userId: 'gary@lid' }]);
+    expect(JSON.parse(file)).toEqual({ 'אדם שושן': 'adam@lid' });
+  });
+
+  it('the proven owner takes their name back from another id', async () => {
+    file = JSON.stringify({ 'גרי כוכבי': 'evil@lid', "ג'רי כוכבי": 'evil@lid', Dana: 'dana@lid' });
+    await learnName('גרי כוכבי', 'gary@lid', [{ name: 'גרי כוכבי', userId: 'gary@lid' }]);
+    expect(JSON.parse(file)).toEqual({ 'גרי כוכבי': 'gary@lid', Dana: 'dana@lid' });
+  });
 });

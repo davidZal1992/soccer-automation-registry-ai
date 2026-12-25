@@ -1,6 +1,7 @@
 import { readFile, mkdir } from 'fs/promises';
 import writeFile from 'write-file-atomic';
 import { join } from 'path';
+import { normalizeHebrewName } from './nameMatch.js';
 import { stripInvisible, normalizeJid } from '../utils/helpers.js';
 
 const DATA_DIR = './data';
@@ -41,16 +42,22 @@ export function cleanDisplayName(name: string | undefined): string {
 
 /**
  * Remember a sender's WhatsApp display name -> id, as a hint only. Anyone can set their display name to another
- * player's name, so it never replaces an entry of another id and never takes the name of a known person.
+ * player's name, so it never takes a name (or a spelling variant of it) held by another id or a known person.
+ * Only a known person — admin or linked player — can take their own name back.
  */
 export async function learnName(
   name: string | undefined, lid: string, knownPeople: Array<{ name: string; userId: string }> = [],
 ): Promise<void> {
   const clean = cleanDisplayName(name);
   if (!clean || !lid) return;
-  if (knownPeople.some(p => p.name === clean && normalizeJid(p.userId) !== lid)) return;
+  const key = normalizeHebrewName(clean); // the loosest form any reader of the directory compares by
+  const owners = knownPeople.filter(p => normalizeHebrewName(p.name) === key);
+  if (owners.some(p => normalizeJid(p.userId) !== lid)) return;
   const registry = await loadRegistry();
-  if (Object.hasOwn(registry, clean)) return;
+  const takenByOthers = Object.keys(registry).filter(n => normalizeHebrewName(n) === key && normalizeJid(registry[n]) !== lid);
+  if (takenByOthers.length > 0 && owners.length === 0) return;
+  if (takenByOthers.length === 0 && Object.hasOwn(registry, clean)) return;
+  for (const n of takenByOthers) delete registry[n];
   registry[clean] = lid;
   await saveRegistry(registry);
 }
@@ -67,7 +74,8 @@ export async function bulkUpdateFromParticipants(
   let changed = false;
   for (const p of participants) {
     const clean = cleanDisplayName(p.notify);
-    if (clean && !Object.hasOwn(registry, clean)) {
+    const key = normalizeHebrewName(clean);
+    if (clean && !Object.keys(registry).some(n => normalizeHebrewName(n) === key)) {
       registry[clean] = p.id;
       changed = true;
     }
