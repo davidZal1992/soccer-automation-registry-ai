@@ -12,6 +12,11 @@ export interface TbPlayer {
   needsReview: boolean;
 }
 
+/** The rest of the code relies on aliases being a list. */
+export function withAliases(player: TbPlayer): TbPlayer {
+  return { ...player, aliases: player.aliases ?? [] };
+}
+
 export interface TbTeam {
   teamId: number;
   players: TbPlayer[];
@@ -26,7 +31,7 @@ export interface TbTeamsResponse {
 export class TeamsBuilderError extends Error {
   constructor(
     message: string,
-    readonly status: number | null, // null = network error / timeout
+    readonly status: number | null, // null = network error / timeout / unusable answer
     readonly body: Record<string, unknown> = {},
   ) {
     super(message);
@@ -58,8 +63,10 @@ export class TeamsBuilderClient {
     this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
-  listPlayers(): Promise<TbPlayer[]> {
-    return this.request('GET', '/players');
+  async listPlayers(): Promise<TbPlayer[]> {
+    const players = await this.request<TbPlayer[]>('GET', '/players');
+    if (!Array.isArray(players)) throw new TeamsBuilderError('Unexpected response: no player list', null);
+    return players.map(withAliases);
   }
 
   async findByWhatsappId(whatsappId: string): Promise<TbPlayer | null> {
@@ -87,8 +94,10 @@ export class TeamsBuilderClient {
     return this.request('POST', '/players/by-ids', { playerIds });
   }
 
-  generateTeams(playerIds: number[], numberOfTeams: number): Promise<TbTeamsResponse> {
-    return this.request('POST', '/teams/generate', { playerIds, numberOfTeams });
+  async generateTeams(playerIds: number[], numberOfTeams: number): Promise<TbTeamsResponse> {
+    const response = await this.request<TbTeamsResponse>('POST', '/teams/generate', { playerIds, numberOfTeams });
+    if (!Array.isArray(response?.teams)) throw new TeamsBuilderError('Unexpected response: no teams', null);
+    return response;
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -105,15 +114,17 @@ export class TeamsBuilderClient {
     }
     const text = await res.text();
     let json: unknown = undefined;
+    let notJson = false;
     try {
       json = text ? JSON.parse(text) : undefined;
     } catch {
-      /* non-JSON (e.g. Render's cold-start page) */
+      notJson = true; // e.g. Render's cold-start page
     }
     if (!res.ok) {
       const errBody = json && typeof json === 'object' ? (json as Record<string, unknown>) : {};
       throw new TeamsBuilderError(String(errBody.error ?? `HTTP ${res.status}`), res.status, errBody);
     }
+    if (notJson) throw new TeamsBuilderError('TeamsBuilder did not answer with JSON', null);
     return json as T;
   }
 }

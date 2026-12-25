@@ -6,6 +6,7 @@ import { namesMatch } from './nameMatch.js';
 import { loadTemplate, loadAdmins } from './state.js';
 import { cleanDisplayName, loadRegistry } from './registry.js';
 import { renderTemplate } from './template.js';
+import { postList } from './listApproval.js';
 import { parseTimeString } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
 import { config } from '../config/env.js';
@@ -178,7 +179,12 @@ export async function runAdminAgent(
   const parts: string[] = [];
   if (finalText) parts.push(finalText);
   if (tagged.length) parts.push(`תייגתי בקבוצה הראשית: ${tagged.join(', ')}`);
-  if (changed || showList) parts.push(renderTemplate(await loadTemplate()));
+  if (changed || showList) {
+    const current = await loadTemplate();
+    parts.push(renderTemplate(current));
+    await postList(sock, chatJid, parts.join('\n\n'), current);
+    return;
+  }
   if (parts.length === 0) parts.push('לא הבנתי — אפשר לנסח שוב?');
   await sock.sendMessage(chatJid, { text: parts.join('\n\n') });
 }

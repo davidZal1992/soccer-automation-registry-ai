@@ -4,6 +4,7 @@ import { config } from '../config/env.js';
 import { savePendingApprovalMessageId } from './state.js';
 import { loadTemplate, saveTemplate, resetForNewWeek, saveBotControl, loadBotControl, loadRotation, saveRotation, loadAdmins } from './state.js';
 import { renderTemplate } from './template.js';
+import { LIST_APPROVAL_PROMPT } from './listApproval.js';
 import { processCollectedMessages, sendTemplateToGroup2 } from './registration.js';
 import { logger } from '../utils/logger.js';
 import { refreshPlayerCache, teamsBuilderClientFromEnv } from '../teams/playerCache.js';
@@ -202,7 +203,7 @@ export function setupScheduler(getSock: () => WASocket): void {
       if (!template.firstApprovalDone) {
         const rendered = renderTemplate(template);
         const sent = await sock.sendMessage(config.groupJids.managers, {
-          text: rendered + '\n\nלאישור: תגובת 👍 על ההודעה הזו',
+          text: `${rendered}\n\n${LIST_APPROVAL_PROMPT}`,
         });
         await savePendingApprovalMessageId(sent?.key?.id ?? null);
         logger.info({ id: sent?.key?.id }, 'Sent burst template to Group 1 for approval');
@@ -222,6 +223,7 @@ export function setupScheduler(getSock: () => WASocket): void {
       const sock = getSock();
       template.firstApprovalDone = true;
       await saveTemplate(template);
+      await savePendingApprovalMessageId(null);
       const rendered = renderTemplate(template);
       await sendTemplateToGroup2(sock, rendered);
       await sock.sendMessage(config.groupJids.managers, { text: 'לא התקבל אישור עד 12:30, רשימה נשלחה אוטומטית' });

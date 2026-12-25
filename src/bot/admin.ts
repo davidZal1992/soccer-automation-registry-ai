@@ -2,6 +2,7 @@ import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
 import type { AdminCommand, PlayerSlot, TemplateState } from '../types.js';
 import { loadTemplate, saveTemplate, loadAdmins, saveAdmins, loadRotation } from './state.js';
 import { renderTemplate } from './template.js';
+import { postList } from './listApproval.js';
 import { lookupLid, loadRegistry } from './registry.js';
 import { nameKey, namesMatch, nameMatchesPartially } from './nameMatch.js';
 import { normalizeJid, stripInvisible } from '../utils/helpers.js';
@@ -498,8 +499,7 @@ export async function executeAdminCommand(
     }
 
     case 'show_template': {
-      const rendered = renderTemplate(template);
-      await sock.sendMessage(chatJid, { text: rendered });
+      await postList(sock, chatJid, renderTemplate(template), template);
       logger.info({ command: command.type, sender: senderJid }, 'Admin command executed');
       return; // No save needed
     }
@@ -588,8 +588,7 @@ export async function executeAdminCommand(
     await rescheduleGameDayTimers();
   }
   if (!opts.silent) {
-    const rendered = renderTemplate(template);
-    await sock.sendMessage(chatJid, { text: rendered });
+    await postList(sock, chatJid, renderTemplate(template), template);
   }
   logger.info({ command: command.type, sender: senderJid }, 'Admin command executed');
 }
@@ -598,14 +597,18 @@ async function parseOverrideTemplate(
   rawText: string,
   currentTemplate: TemplateState,
 ): Promise<{ slots: (PlayerSlot | null)[]; waitingList: PlayerSlot[] } | null> {
-  // Build name → userId map from existing template to preserve linked userIds
-  const nameToUserId = new Map<string, string>();
-  for (const s of currentTemplate.slots) {
-    if (s && s.userId) nameToUserId.set(stripInvisible(s.name), s.userId);
+  // Players already on the list keep their WhatsApp id and who registered them
+  const current = new Map<string, PlayerSlot>();
+  for (const p of [...currentTemplate.slots, ...currentTemplate.waitingList]) {
+    if (p) current.set(stripInvisible(p.name), p);
   }
-  for (const w of currentTemplate.waitingList) {
-    if (w.userId) nameToUserId.set(stripInvisible(w.name), w.userId);
-  }
+  const identity = async (name: string): Promise<Pick<PlayerSlot, 'userId' | 'registeredBy'>> => {
+    const known = current.get(name);
+    let userId = known?.userId || await lookupLid(name) || '';
+    // An entry left without an id on purpose (a friend registered them) must not get the friend's id now
+    if (!known?.userId && known?.registeredBy && normalizeJid(userId) === known.registeredBy) userId = '';
+    return { userId, ...(known?.registeredBy ? { registeredBy: known.registeredBy } : {}) };
+  };
 
   const lines = stripInvisible(rawText).split('\n');
   const slots: (PlayerSlot | null)[] = new Array(24).fill(null);
@@ -613,7 +616,7 @@ async function parseOverrideTemplate(
   let foundAny = false;
   let inWaitingList = false;
 
-  const JUNK_PATTERNS = ['מי שלא כותב שם מלא', 'כל אחד יכול לרשום', 'כביסה מספר'];
+  const JUNK_PATTERNS = ['מי שלא כותב שם מלא', 'כל אחד יכול לרשום', 'כביסה מספר', 'מאושר', 'מאשר'];
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -635,8 +638,7 @@ async function parseOverrideTemplate(
       if (inWaitingList && trimmed && !trimmed.startsWith('---')) {
         const cleanName = trimmed.replace(/\(.*?\)/g, '').replace(/\*/g, '').trim();
         if (cleanName && cleanName.split(/\s+/).length >= 2) {
-          const resolvedWaitUserId = nameToUserId.get(cleanName) || await lookupLid(cleanName) || '';
-          waitingList.push({ name: cleanName, userId: resolvedWaitUserId, isLaundry: false, isEquipment: false, isReserve: false });
+          waitingList.push({ name: cleanName, ...await identity(cleanName), isLaundry: false, isEquipment: false, isReserve: false });
           foundAny = true;
         }
       }
@@ -659,12 +661,10 @@ async function parseOverrideTemplate(
 
     const slotIndex = num - 1;
     if (slotIndex >= 0 && slotIndex < 24 && !inWaitingList) {
-      const resolvedUserId = nameToUserId.get(name) || await lookupLid(name) || '';
-      slots[slotIndex] = { name, userId: resolvedUserId, isLaundry, isEquipment, isReserve };
+      slots[slotIndex] = { name, ...await identity(name), isLaundry, isEquipment, isReserve };
       foundAny = true;
     } else if (inWaitingList) {
-      const resolvedWaitUserId2 = nameToUserId.get(name) || await lookupLid(name) || '';
-      waitingList.push({ name, userId: resolvedWaitUserId2, isLaundry: false, isEquipment: false, isReserve: false });
+      waitingList.push({ name, ...await identity(name), isLaundry: false, isEquipment: false, isReserve: false });
       foundAny = true;
     }
   }

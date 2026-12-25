@@ -27,4 +27,5 @@ Thumbs.db
 
 # Claude Code local config
 .claude/
-backfill-report*.md
+# Backfill output — contains player names and WhatsApp ids
+backfill-report*
