@@ -1,7 +1,7 @@
 import { readFile, mkdir } from 'fs/promises';
 import writeFile from 'write-file-atomic';
 import { join } from 'path';
-import { sameDirectoryName } from './nameMatch.js';
+import { couldBeSamePerson, nameTokens, sameDirectoryName } from './nameMatch.js';
 import { stripInvisible, normalizeJid } from '../utils/helpers.js';
 
 const DATA_DIR = './data';
@@ -40,13 +40,28 @@ export function cleanDisplayName(name: string | undefined): string {
   return /\p{L}/u.test(clean) ? clean : '';
 }
 
+type KnownPerson = { name: string; userId: string };
+
+/**
+ * Is this directory entry provably wrong? True when its id belongs to a known person (admin or linked player) whose
+ * names share nothing with it — e.g. a friend's name stored under the id of whoever registered them.
+ * Only full Hebrew names are judged: a short or English display name says nothing either way.
+ */
+function isMisfiled(name: string, id: string, knownPeople: KnownPerson[]): boolean {
+  const isFullHebrew = (n: string) => /[א-ת]/.test(n) && nameTokens(n).length >= 2;
+  const holderNames = knownPeople.filter(p => normalizeJid(p.userId) === normalizeJid(id)).map(p => p.name);
+  if (!isFullHebrew(name) || !holderNames.some(isFullHebrew)) return false;
+  const tokens = nameTokens(name);
+  return holderNames.every(n => !couldBeSamePerson(n, name) && !nameTokens(n).some(t => tokens.includes(t)));
+}
+
 /**
  * Remember a sender's WhatsApp display name -> id, as a hint only. Anyone can set their display name to another
  * player's name, so it never takes a name (or a spelling variant of it) held by another id or a known person.
- * Only a known person — admin or linked player — can take their own name back.
+ * Only a known person — admin or linked player — can take their own name back; a misfiled entry holds nothing.
  */
 export async function learnName(
-  name: string | undefined, lid: string, knownPeople: Array<{ name: string; userId: string }> = [],
+  name: string | undefined, lid: string, knownPeople: KnownPerson[] = [],
 ): Promise<void> {
   const clean = cleanDisplayName(name);
   if (!clean || !lid) return;
@@ -54,7 +69,7 @@ export async function learnName(
   if (owners.some(p => normalizeJid(p.userId) !== lid)) return;
   const registry = await loadRegistry();
   const takenByOthers = Object.keys(registry).filter(n => sameDirectoryName(n, clean) && normalizeJid(registry[n]) !== lid);
-  if (takenByOthers.length > 0 && owners.length === 0) return;
+  if (owners.length === 0 && takenByOthers.some(n => !isMisfiled(n, registry[n], knownPeople))) return;
   if (takenByOthers.length === 0 && Object.hasOwn(registry, clean)) return;
   for (const n of takenByOthers) delete registry[n];
   registry[clean] = lid;

@@ -292,6 +292,64 @@ describe('👍 / 🔄', () => {
   });
 });
 
+describe('👍 after the list changed', () => {
+  it('refuses to send an outdated split', async () => {
+    const teamsId = await closeAndGenerate();
+    mockTemplate.slots[7] = { ...slot('מחליף חדש'), playerId: 999 };
+    await react(teamsId, '👍');
+    expect(sent.some(m => m.jid === PLAYERS)).toBe(false);
+    expect(lastTo(MANAGERS).text).toContain('הרשימה השתנתה');
+    expect(mockFlow!.teamsMsg!.sent).toBe(false);
+  });
+
+  it('a failed new split does not leave the old one approvable', async () => {
+    const teamsId = await closeAndGenerate();
+    mockTemplate.slots[7] = null;
+    await generateTeams(deps(), ADMIN);
+    await react(teamsId, '👍');
+    expect(sent.some(m => m.jid === PLAYERS)).toBe(false);
+  });
+
+  it('a mere change of order is still the same split', async () => {
+    const teamsId = await closeAndGenerate();
+    mockTemplate.slots.reverse();
+    await react(teamsId, '👍');
+    expect(sent.filter(m => m.jid === PLAYERS)).toHaveLength(1);
+  });
+});
+
+describe('👍 on the link request', () => {
+  const askForLink = async (): Promise<string> => {
+    players[5].whatsappId = null;
+    mockTemplate.slots[5] = slot(players[5].name, 'new-number@lid');
+    await generateTeams(deps(), ADMIN);
+    return mockFlow!.linkMsg!.id;
+  };
+
+  it('while the bot is busy: the request survives and a later 👍 works', async () => {
+    const ask = await askForLink();
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    client.listPlayers.mockImplementationOnce(async () => { await gate; throw new TeamsBuilderError('bad request', 400); });
+    const running = generateTeams(deps(), ADMIN);
+    await react(ask, '👍');
+    expect(client.link).not.toHaveBeenCalled();
+    expect(mockFlow!.linkMsg?.id).toBe(ask);
+    release();
+    await running;
+    await react(ask, '👍');
+    expect(client.link).toHaveBeenCalledTimes(1);
+    expect(mockFlow!.teamsMsg).not.toBeNull();
+  });
+
+  it('two at once link and generate once', async () => {
+    const ask = await askForLink();
+    await Promise.all([react(ask, '👍'), react(ask, '👍')]);
+    expect(client.link).toHaveBeenCalledTimes(1);
+    expect(client.generateTeams).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('state for the admin agent', () => {
   it('describes whether a split is waiting for 👍', async () => {
     expect(await describeTeamsState()).toContain('no team split');

@@ -12,6 +12,7 @@ export interface TeamsFlowState {
   teamsMsg: {
     id: string; // latest teams message — 👍 sends; older ones are ignored
     attempt: number;
+    playerIds: number[]; // who was split — 👍 is refused once the list no longer has exactly these players
     playersText: string; // exactly what 👍 sends to the players group
     sent: boolean;
   } | null;

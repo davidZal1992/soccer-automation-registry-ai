@@ -36,6 +36,8 @@ vi.mock('../bot/state.js', () => ({
   loadBotControl: vi.fn(() => Promise.resolve(structuredClone(mockBotControl))),
   loadAdmins: vi.fn(() => Promise.resolve([{ userId: ADMIN_JID, name: 'Admin' }])),
   saveAdmins: vi.fn(() => Promise.resolve()),
+  loadPendingApprovalMessageId: vi.fn(() => Promise.resolve(null)),
+  savePendingApprovalMessageId: vi.fn(() => Promise.resolve()),
   loadRotation: vi.fn(() =>
     Promise.resolve({
       currentIndex: 0,

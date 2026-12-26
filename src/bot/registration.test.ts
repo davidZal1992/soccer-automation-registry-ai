@@ -49,7 +49,6 @@ vi.mock('./admin.js', () => ({
       template.waitingList.push(player);
     }
   }),
-  removePlayerFromTemplate: vi.fn(() => ({ promoted: null })),
   promoteFromWaitingList: vi.fn(() => null),
 }));
 
@@ -89,7 +88,6 @@ import {
   processCollectedMessages,
 } from './registration.js';
 import { parseRegistrationMessages } from './claude.js';
-import { removePlayerFromTemplate } from './admin.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -421,8 +419,7 @@ describe('processCollectedMessages — 2026-11-21 fixes', () => {
 
     await processCollectedMessages(mockSock);
 
-    // removePlayerFromTemplate is mocked in this file — assert it was asked to remove the sender
-    expect(removePlayerFromTemplate).toHaveBeenCalledWith(expect.anything(), DINO);
+    expect(mockTemplate.slots.some(s => s?.userId === DINO)).toBe(false);
     expect(mockWeekly.userIdMap[DINO]).toBeUndefined();
   });
 
@@ -530,8 +527,7 @@ describe('processCollectedMessages — 2026-11-21 fixes', () => {
       mockRoster = [{ id: 7, name: 'משה כהן', aliases: [], whatsappId: MOSHE }];
       mockTemplate.slots[0] = { ...P('משה כהן', ''), playerId: 7, registeredBy: 'ron@lid' };
       await cancel();
-      expect(removePlayerFromTemplate).toHaveBeenCalledWith(
-        expect.objectContaining({ slots: expect.arrayContaining([expect.objectContaining({ name: 'משה כהן', userId: MOSHE })]) }), MOSHE);
+      expect(mockTemplate.slots[0]).toBeNull();
       expect(adminsTold()).toBe(false);
       mockRoster = [];
     });
@@ -548,7 +544,6 @@ describe('processCollectedMessages — 2026-11-21 fixes', () => {
       mockTemplate.slots[0] = P('משה כהן', '');
       await cancel();
       expect(mockTemplate.slots[0]?.name).toBe('משה כהן');
-      expect(removePlayerFromTemplate).not.toHaveBeenCalled();
       expect(adminsTold()).toBe(true);
     });
 

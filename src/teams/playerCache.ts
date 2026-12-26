@@ -4,7 +4,8 @@
 import { readFile, mkdir } from 'fs/promises';
 import writeFile from 'write-file-atomic';
 import { join } from 'path';
-import { TeamsBuilderClient, withRetry, type TbPlayer } from './client.js';
+import { logger } from '../utils/logger.js';
+import { TeamsBuilderClient, withAliases, withRetry, type TbPlayer } from './client.js';
 
 const DATA_DIR = './data';
 const CACHE_FILE = 'teamsbuilder-players.json';
@@ -17,7 +18,7 @@ export interface PlayerCache {
 export async function loadPlayerCache(): Promise<PlayerCache> {
   try {
     const parsed = JSON.parse(await readFile(join(DATA_DIR, CACHE_FILE), 'utf-8')) as PlayerCache;
-    return Array.isArray(parsed.players) ? parsed : { fetchedAt: null, players: [] };
+    return Array.isArray(parsed.players) ? { ...parsed, players: parsed.players.map(withAliases) } : { fetchedAt: null, players: [] };
   } catch {
     return { fetchedAt: null, players: [] };
   }
@@ -28,11 +29,19 @@ export async function savePlayerCache(cache: PlayerCache): Promise<void> {
   await writeFile(join(DATA_DIR, CACHE_FILE), JSON.stringify(cache, null, 2), 'utf-8');
 }
 
+let warnedHalfConfigured = false;
+
 /** null when the bot is not configured to talk to TeamsBuilder (feature off). */
 export function teamsBuilderClientFromEnv(): TeamsBuilderClient | null {
   const baseUrl = process.env.TEAMSBUILDER_URL;
   const serviceKey = process.env.TEAMSBUILDER_BOT_KEY;
-  if (!baseUrl || !serviceKey) return null;
+  if (!baseUrl || !serviceKey) {
+    if ((baseUrl || serviceKey) && !warnedHalfConfigured) {
+      warnedHalfConfigured = true;
+      logger.warn('Team generation is off: set both TEAMSBUILDER_URL and TEAMSBUILDER_BOT_KEY');
+    }
+    return null;
+  }
   return new TeamsBuilderClient({ baseUrl, serviceKey });
 }
 

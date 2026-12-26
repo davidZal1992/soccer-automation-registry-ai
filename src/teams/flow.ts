@@ -74,6 +74,12 @@ export async function handleTeamsReaction(
   return true;
 }
 
+/** A split was posted, not sent yet, and waits for an admin's 👍. */
+export async function isSplitWaiting(): Promise<boolean> {
+  const { teamsMsg } = await currentState(await loadTemplate());
+  return teamsMsg !== null && !teamsMsg.sent;
+}
+
 /** One line for the admin agent: is a split waiting for 👍? (lets it read "תעשה שוב" as a new split) */
 export async function describeTeamsState(): Promise<string> {
   const template = await loadTemplate();
@@ -81,6 +87,13 @@ export async function describeTeamsState(): Promise<string> {
   if (!state.teamsMsg) return 'Teams: no team split has been made yet this week.';
   const sent = state.teamsMsg.sent ? 'already sent to the players group' : 'waiting for an admin 👍';
   return `Teams: split #${state.teamsMsg.attempt} was posted in this chat and is ${sent}.`;
+}
+
+/** Is the split still about exactly the players on the list? (order doesn't matter) */
+function matchesList(playerIds: number[], template: TemplateState): boolean {
+  const onList = template.slots.filter(s => s !== null).map(s => s.playerId);
+  const split = new Set<number | undefined>(playerIds);
+  return onList.length === playerIds.length && new Set(onList).size === onList.length && onList.every(id => split.has(id));
 }
 
 async function exclusive(deps: TeamsFlowDeps, fn: () => Promise<void>): Promise<void> {
@@ -186,7 +199,7 @@ async function generateLocked(deps: TeamsFlowDeps, requestedBy: string): Promise
   const id = await say(deps, formatTeamsForAdmins(teams, attempt, notes));
   state.attempts = attempt;
   state.linkMsg = null;
-  state.teamsMsg = id ? { id, attempt, playersText: formatTeamsForPlayers(teams), sent: false } : null;
+  state.teamsMsg = id ? { id, attempt, playerIds, playersText: formatTeamsForPlayers(teams), sent: false } : null;
   await saveFlowState(state);
   logger.info({ attempt }, 'Teams flow: teams posted to admins');
 }
@@ -195,13 +208,13 @@ export async function confirmLinks(deps: TeamsFlowDeps, approvedBy: string): Pro
   if (!(await adminOnly(approvedBy, 'link'))) return;
   const client = deps.client;
   if (!client) return;
-  const template = await loadTemplate();
-  const state = await currentState(template);
-  const links = state.linkMsg?.links ?? [];
-  if (links.length === 0) return;
-
-  const failed: string[] = [];
+  // Everything under one lock: a 👍 that arrives while the bot is busy must leave the request as it was.
   await exclusive(deps, async () => {
+    const state = await currentState(await loadTemplate());
+    const links = state.linkMsg?.links ?? [];
+    if (links.length === 0) return;
+
+    const failed: string[] = [];
     for (const l of links) {
       try {
         await withRetry(() => client.link(l.playerId, l.whatsappId, l.slotName), deps.retry);
@@ -209,14 +222,14 @@ export async function confirmLinks(deps: TeamsFlowDeps, approvedBy: string): Pro
         failed.push(`${l.slotName}: ${(e as Error).message}`);
       }
     }
+    logger.info({ approvedBy, linked: links.length - failed.length, failed: failed.length }, 'Teams flow: links confirmed');
+    state.linkMsg = null;
+    await saveFlowState(state);
+    if (failed.length > 0) {
+      await say(deps, `⚠️ חלק מהקישורים נכשלו:\n${failed.map(f => `• ${f}`).join('\n')}`);
+    }
+    await generateLocked(deps, approvedBy);
   });
-  logger.info({ approvedBy, linked: links.length - failed.length, failed: failed.length }, 'Teams flow: links confirmed');
-  state.linkMsg = null;
-  await saveFlowState(state);
-  if (failed.length > 0) {
-    await say(deps, `⚠️ חלק מהקישורים נכשלו:\n${failed.map(f => `• ${f}`).join('\n')}`);
-  }
-  await generateTeams(deps, approvedBy);
 }
 
 export async function approveTeams(deps: TeamsFlowDeps, approvedBy: string): Promise<void> {
@@ -231,6 +244,11 @@ export async function approveTeams(deps: TeamsFlowDeps, approvedBy: string): Pro
     }
     if (teams.sent) {
       await say(deps, 'החלוקה הזו כבר נשלחה לקבוצה ✅');
+      return;
+    }
+    if (!matchesList(teams.playerIds ?? [], template)) {
+      logger.info({ approvedBy, attempt: teams.attempt }, 'Teams flow: approval refused — the list changed');
+      await say(deps, `⚠️ הרשימה השתנתה מאז חלוקה #${teams.attempt} — לא שלחתי. ${RETRY_HINT}.`);
       return;
     }
     // Mark first, so a second 👍 arriving while we send cannot send twice.

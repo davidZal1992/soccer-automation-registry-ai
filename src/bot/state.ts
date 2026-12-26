@@ -174,16 +174,27 @@ export async function resetForNewWeek(): Promise<void> {
   await saveTemplate(newTemplate);
   await saveWeekly({ userIdMap: {}, messagesCollected: [] });
   await saveBotControl({ sleeping: false });
+  await savePendingApprovalMessageId(null); // a 👍 on last week's message must not publish the new list
 }
 
 
-// Id of the Friday burst list the bot posted to the managers group for approval.
-// An admin reacting 👍 to that message approves it.
+// Id of the latest list the bot posted to the managers group for approval (Friday burst, or a corrected list).
+// An admin reacting 👍 to that message approves it; null means nothing is waiting. Replaced ids are kept so a
+// 👍 on an outdated list can be answered instead of silently ignored.
+interface PendingApproval { id: string | null; replacedIds?: string[] }
+
+const loadPendingApproval = () => loadState<PendingApproval>('pending-approval.json', { id: null });
+
 export async function savePendingApprovalMessageId(id: string | null): Promise<void> {
-  await saveState('pending-approval.json', { id });
+  const old = await loadPendingApproval();
+  const replacedIds = id === null ? [] : [...(old.replacedIds ?? []), ...(old.id && old.id !== id ? [old.id] : [])];
+  await saveState<PendingApproval>('pending-approval.json', { id, replacedIds });
+}
+
+export async function isReplacedApprovalMessage(id: string): Promise<boolean> {
+  return ((await loadPendingApproval()).replacedIds ?? []).includes(id);
 }
 
 export async function loadPendingApprovalMessageId(): Promise<string | null> {
-  const s = await loadState<{ id: string | null }>('pending-approval.json', { id: null });
-  return s.id;
+  return (await loadPendingApproval()).id;
 }
