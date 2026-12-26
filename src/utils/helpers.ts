@@ -37,6 +37,11 @@ export function isBotMentioned(msg: WAMessage, botJid: string, botLid?: string):
   });
 }
 
+/** Remove invisible formatting characters (word joiner, RTL marks…) that WhatsApp adds to pasted lists. */
+export function stripInvisible(text: string): string {
+  return text.replace(/\p{Cf}/gu, '');
+}
+
 export function getMessageText(msg: WAMessage): string {
   return (
     msg.message?.conversation ||
@@ -46,6 +51,7 @@ export function getMessageText(msg: WAMessage): string {
 }
 
 export function isAdminCommandWindowOpen(): boolean {
+  return true; // command-hours restriction removed at the admin's request (2026-10-09)
   const now = new Date();
   const israelTime = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Jerusalem' }));
   const day = israelTime.getDay(); // 0=Sun, 6=Sat
@@ -68,8 +74,9 @@ export function isAdminCommandWindowOpen(): boolean {
 }
 
 
+/** A message that is nothing but "approved" / "not approved". */
 export function isApprovalMessage(text: string): boolean {
-  return /מאושר|אני מאשר|אישור/.test(text);
+  return /^(לא\s+)?(אני\s+)?(לא\s+)?(מאשרת?|מאושר(ת)?|אישור)[!.\s]*$/.test(text.trim());
 }
 
 export function parseTimeString(text: string): string | null {

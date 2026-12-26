@@ -36,6 +36,8 @@ vi.mock('../bot/state.js', () => ({
   loadBotControl: vi.fn(() => Promise.resolve(structuredClone(mockBotControl))),
   loadAdmins: vi.fn(() => Promise.resolve([{ userId: ADMIN_JID, name: 'Admin' }])),
   saveAdmins: vi.fn(() => Promise.resolve()),
+  loadPendingApprovalMessageId: vi.fn(() => Promise.resolve(null)),
+  savePendingApprovalMessageId: vi.fn(() => Promise.resolve()),
   loadRotation: vi.fn(() =>
     Promise.resolve({
       currentIndex: 0,
@@ -57,6 +59,7 @@ vi.mock('../bot/template.js', () => ({
 vi.mock('../bot/registry.js', () => ({
   updateRegistry: vi.fn(() => Promise.resolve()),
   lookupLid: vi.fn(() => Promise.resolve('')),
+  loadRegistry: vi.fn(() => Promise.resolve({})),
 }));
 
 vi.mock('../config/env.js', () => ({
@@ -69,6 +72,7 @@ vi.mock('../config/env.js', () => ({
 }));
 
 vi.mock('../utils/helpers.js', () => ({
+  stripInvisible: (t: string) => t,
   normalizeJid: vi.fn((jid: string) => jid),
 }));
 
@@ -214,7 +218,7 @@ describe('Approval Flow E2E', () => {
   // Scenario 2: Admin modifies list then approves
   // =========================================================================
   describe('Scenario 2: Admin modifies list then approves', () => {
-    it('processes burst, admin approves with override adding a player, then late messages arrive', async () => {
+    it('processes burst, admin replaces the list adding a player, approves, then late messages arrive', async () => {
       // --- Step 1: Same setup with 3 burst players ---
       mockWeekly = makeWeekly(burstMessages);
       vi.mocked(parseRegistrationMessages).mockResolvedValue([...burstLLMResponse]);
@@ -233,11 +237,12 @@ describe('Approval Flow E2E', () => {
         mockSock,
         makeAdminMsg(MANAGERS_GROUP),
         {
-          type: 'approve_with_override',
+          type: 'override_template',
           rawText: '1. יובל דהן\n2. איתי גביש\n3. רון שגב\n4. אדיר דהן',
         },
         ADMIN_JID,
       );
+      await executeAdminCommand(mockSock, makeAdminMsg(MANAGERS_GROUP), { type: 'approve' }, ADMIN_JID);
 
       // --- Step 4: Verify template has 4 players ---
       const filledAfterOverride = mockTemplate.slots.filter(s => s !== null);

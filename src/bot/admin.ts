@@ -2,13 +2,89 @@ import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
 import type { AdminCommand, PlayerSlot, TemplateState } from '../types.js';
 import { loadTemplate, saveTemplate, loadAdmins, saveAdmins, loadRotation } from './state.js';
 import { renderTemplate } from './template.js';
-import { lookupLid } from './registry.js';
-import { normalizeJid } from '../utils/helpers.js';
+import { postList } from './listApproval.js';
+import { lookupLid, loadRegistry } from './registry.js';
+import { nameKey, namesMatch, nameMatchesPartially } from './nameMatch.js';
+import { normalizeJid, stripInvisible } from '../utils/helpers.js';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 
+export { nameKey };
+
+// Resolve a typed name to a known person: admins first, then the group-participant registry.
+// Exact (loose) match wins; otherwise a unique prefix match (e.g. first name only).
+async function resolvePlayer(typed: string): Promise<{ name: string; userId: string } | null> {
+  const key = nameKey(typed);
+  const admins = await loadAdmins();
+  const registry = await loadRegistry();
+  const candidates: Array<{ name: string; userId: string }> = [
+    ...admins.map(a => ({ name: a.name, userId: normalizeJid(a.userId) })),
+    ...Object.entries(registry).map(([name, userId]) => ({ name, userId: normalizeJid(userId) })),
+  ];
+  const exact = candidates.find(c => nameKey(c.name) === key);
+  if (exact) return exact;
+  const prefix = candidates.filter(c => nameKey(c.name).startsWith(key + ' ') || key.startsWith(nameKey(c.name) + ' '));
+  const unique = [...new Map(prefix.map(c => [c.userId, c])).values()];
+  return unique.length === 1 ? unique[0] : null;
+}
+
 function isFullName(name: string): boolean {
   return name.split(/\s+/).length >= 2;
+}
+
+export interface RemovalTarget {
+  slotIndex: number;
+  waitingListIndex: number;
+  /** Populated only when a partial name matched more than one player. */
+  ambiguousNames: string[];
+}
+
+/**
+ * Locate the player a remove_player command refers to (recovered from the Oracle server, 2026-08-17).
+ * Name matching is normalized (see nameMatch.ts) because admins type Hebrew spelling variants.
+ * Exact match wins; then an unambiguous partial match ("אדם" for "אדם שושן"); then the role.
+ */
+export function findPlayerForRemoval(
+  template: TemplateState,
+  command: { name?: string; role?: 'equipment' | 'laundry' | 'reserve' },
+): RemovalTarget {
+  const nameOf = (t: { slotIndex: number; waitingListIndex: number }): string =>
+    t.slotIndex !== -1 ? template.slots[t.slotIndex]!.name : template.waitingList[t.waitingListIndex].name;
+
+  if (command.name) {
+    const exactSlot = template.slots.findIndex(s => s && namesMatch(s.name, command.name));
+    if (exactSlot !== -1) return { slotIndex: exactSlot, waitingListIndex: -1, ambiguousNames: [] };
+
+    const exactWait = template.waitingList.findIndex(w => namesMatch(w.name, command.name));
+    if (exactWait !== -1) return { slotIndex: -1, waitingListIndex: exactWait, ambiguousNames: [] };
+
+    const partial: Array<{ slotIndex: number; waitingListIndex: number }> = [];
+    template.slots.forEach((s, i) => {
+      if (s && nameMatchesPartially(s.name, command.name)) partial.push({ slotIndex: i, waitingListIndex: -1 });
+    });
+    template.waitingList.forEach((w, i) => {
+      if (nameMatchesPartially(w.name, command.name)) partial.push({ slotIndex: -1, waitingListIndex: i });
+    });
+
+    if (partial.length === 1) return { ...partial[0], ambiguousNames: [] };
+    if (partial.length > 1) {
+      // Never guess between two people — make the admin disambiguate.
+      return { slotIndex: -1, waitingListIndex: -1, ambiguousNames: partial.map(nameOf) };
+    }
+  }
+
+  if (command.role) {
+    const role = command.role;
+    const hasRole = (p: PlayerSlot): boolean =>
+      role === 'equipment' ? p.isEquipment : role === 'laundry' ? p.isLaundry : Boolean(p.isReserve);
+    const roleSlot = template.slots.findIndex(s => s && hasRole(s));
+    if (roleSlot !== -1) return { slotIndex: roleSlot, waitingListIndex: -1, ambiguousNames: [] };
+
+    const roleWait = template.waitingList.findIndex(w => hasRole(w));
+    if (roleWait !== -1) return { slotIndex: -1, waitingListIndex: roleWait, ambiguousNames: [] };
+  }
+
+  return { slotIndex: -1, waitingListIndex: -1, ambiguousNames: [] };
 }
 
 export function addPlayerToTemplate(
@@ -96,14 +172,47 @@ export function promoteFromWaitingList(
   return promoted;
 }
 
+// A pasted list / approval / reset republishes the whole list — no per-player tags for those.
+const NO_ANNOUNCE_COMMANDS = new Set<AdminCommand['type']>(['override_template', 'approve', 'reset_list']);
+
+/**
+ * Tag, in the players group, the people who moved from the waiting list into the game as the NET
+ * result of an admin action. Called once per admin message (not per internal step), so a command that
+ * moves people around in several steps can't tag the wrong person. Returns the names that were tagged.
+ */
+export async function announcePromotions(
+  sock: WASocket,
+  before: TemplateState,
+  after: TemplateState,
+): Promise<string[]> {
+  if (!after.firstApprovalDone) return []; // the list isn't public yet
+  const key = (p: PlayerSlot) => (p.userId ? normalizeJid(p.userId) : `name:${nameKey(p.name)}`);
+  const wasWaiting = new Set(before.waitingList.map(key));
+  const wasPlaying = new Set(before.slots.filter(Boolean).map(s => key(s!)));
+  const promoted = after.slots
+    .filter((s): s is PlayerSlot => !!s && wasWaiting.has(key(s)) && !wasPlaying.has(key(s)))
+    .filter(s => s.userId);
+  if (promoted.length === 0) return [];
+  const mentions = promoted.map(p => p.userId);
+  const tags = mentions.map(id => `@${id.replace(/@.*/, '')}`).join(' ');
+  await sock.sendMessage(config.groupJids.players, {
+    text: `${tags} ${promoted.length === 1 ? 'נכנסת' : 'נכנסתם'}`,
+    mentions,
+  });
+  logger.info({ promoted: promoted.map(p => p.name) }, 'Announced promotions from admin action');
+  return promoted.map(p => p.name);
+}
+
 export async function executeAdminCommand(
   sock: WASocket,
   msg: WAMessage,
   command: AdminCommand,
   senderJid: string,
+  opts: { silent?: boolean } = {},
 ): Promise<void> {
   const chatJid = msg.key.remoteJid!;
   const template = await loadTemplate();
+  const before = structuredClone(template);
 
   switch (command.type) {
     case 'register_self': {
@@ -120,14 +229,27 @@ export async function executeAdminCommand(
       break;
     }
 
-    case 'remove_self': {
-      const { promoted: selfPromoted } = removePlayerFromTemplate(template, senderJid);
-      if (selfPromoted?.userId) {
-        await sock.sendMessage(config.groupJids.players, {
-          text: `@${selfPromoted.userId.replace(/@.*/, '')} נכנסת`,
-          mentions: [selfPromoted.userId],
-        });
+    case 'add_player': {
+      const resolved = await resolvePlayer(command.name);
+      const name = resolved?.name ?? command.name;
+      const userId = resolved?.userId ?? '';
+      const already = [...template.slots, ...template.waitingList].some(
+        p => p && ((userId && p.userId && normalizeJid(p.userId) === userId) || nameKey(p.name) === nameKey(name)),
+      );
+      if (already) {
+        await sock.sendMessage(chatJid, { text: `${name} כבר ברשימה` });
+        return;
       }
+      if (!resolved && !isFullName(command.name)) {
+        await sock.sendMessage(chatJid, { text: `לא מצאתי שחקן בשם "${command.name}" — צריך שם מלא (שם פרטי + משפחה)` });
+        return;
+      }
+      addPlayerToTemplate(template, { name, userId, isLaundry: false, isEquipment: false, isReserve: false });
+      break;
+    }
+
+    case 'remove_self': {
+      removePlayerFromTemplate(template, senderJid); // promotions are announced once, after the command
       break;
     }
 
@@ -263,43 +385,71 @@ export async function executeAdminCommand(
     }
 
     case 'remove_player': {
-      // Find player by name or by role (equipment/laundry)
-      let rpSlotIdx = -1;
-      let rpWaitIdx = -1;
+      const { slotIndex: rpSlotIdx, waitingListIndex: rpWaitIdx, ambiguousNames } = findPlayerForRemoval(template, command);
 
-      if (command.name) {
-        rpSlotIdx = template.slots.findIndex(s => s && s.name === command.name);
-        if (rpSlotIdx === -1) rpWaitIdx = template.waitingList.findIndex(w => w.name === command.name);
-      } else if (command.role === 'equipment') {
-        rpSlotIdx = template.slots.findIndex(s => s && s.isEquipment);
-        if (rpSlotIdx === -1) rpWaitIdx = template.waitingList.findIndex(w => w.isEquipment);
-      } else if (command.role === 'laundry') {
-        rpSlotIdx = template.slots.findIndex(s => s && s.isLaundry);
-        if (rpSlotIdx === -1) rpWaitIdx = template.waitingList.findIndex(w => w.isLaundry);
-      } else if (command.role === 'reserve') {
-        rpSlotIdx = template.slots.findIndex(s => s && s.isReserve);
-        if (rpSlotIdx === -1) rpWaitIdx = template.waitingList.findIndex(w => w.isReserve);
+      if (ambiguousNames.length > 0) {
+        logger.info({ name: command.name, ambiguousNames }, 'remove_player is ambiguous');
+        await sock.sendMessage(chatJid, {
+          text: `יש כמה שחקנים שמתאימים ל"${command.name}": ${ambiguousNames.join(', ')}\nתכתוב שם מלא`,
+        });
+        return;
       }
 
       if (rpSlotIdx !== -1) {
         const removedPlayer = template.slots[rpSlotIdx]!;
         template.slots[rpSlotIdx] = null;
-        const promoted = promoteFromWaitingList(template, rpSlotIdx);
-        if (promoted?.userId) {
-          await sock.sendMessage(config.groupJids.players, {
-            text: `@${promoted.userId.replace(/@.*/, '')} נכנסת`,
-            mentions: [promoted.userId],
-          });
-        }
+        promoteFromWaitingList(template, rpSlotIdx); // announced once, after the command — see announcePromotions
         logger.info({ name: removedPlayer.name, role: command.role }, 'Removed player');
       } else if (rpWaitIdx !== -1) {
         const removedPlayer = template.waitingList.splice(rpWaitIdx, 1)[0];
         logger.info({ name: removedPlayer.name, role: command.role }, 'Removed player from waiting list');
       } else {
         const label = command.name || (command.role === 'equipment' ? 'ציוד' : command.role === 'reserve' ? 'מילואים' : 'כביסה');
+        logger.warn(
+          { name: command.name, role: command.role, slotNames: template.slots.filter(Boolean).map(s => s!.name) },
+          'remove_player found no match',
+        );
         await sock.sendMessage(chatJid, { text: `${label} לא נמצא ברשימה` });
         return;
       }
+      break;
+    }
+
+    case 'replace_player': {
+      // "תוציא את X ותכניס במקומו את Y": Y takes X's exact slot — no automatic promotion of waiting-list #1.
+      const out = findPlayerForRemoval(template, { name: command.outName });
+      if (out.ambiguousNames.length > 0) {
+        await sock.sendMessage(chatJid, { text: `יש כמה שחקנים שמתאימים ל"${command.outName}": ${out.ambiguousNames.join(', ')}\nתכתוב שם מלא` });
+        return;
+      }
+      if (out.slotIndex === -1) {
+        await sock.sendMessage(chatJid, { text: `${command.outName} לא נמצא ברשימה` });
+        return;
+      }
+      const outPlayer = template.slots[out.slotIndex]!;
+      if (namesMatch(outPlayer.name, command.inName)) return;
+      if (template.slots.some(s => s && namesMatch(s.name, command.inName))) {
+        await sock.sendMessage(chatJid, { text: `${command.inName} כבר ברשימה` });
+        return;
+      }
+      const waitIdx = template.waitingList.findIndex(w => namesMatch(w.name, command.inName));
+      let incoming: PlayerSlot;
+      if (waitIdx !== -1) {
+        incoming = template.waitingList.splice(waitIdx, 1)[0];
+      } else {
+        const resolved = await resolvePlayer(command.inName);
+        if (!resolved && !isFullName(command.inName)) {
+          await sock.sendMessage(chatJid, { text: `לא מצאתי שחקן בשם "${command.inName}" — צריך שם מלא (שם פרטי + משפחה)` });
+          return;
+        }
+        incoming = { name: resolved?.name ?? command.inName, userId: resolved?.userId ?? '', isLaundry: false, isEquipment: false, isReserve: false };
+      }
+      // The duty belongs to the slot (equipment / laundry), so the newcomer inherits it.
+      incoming.isEquipment = outPlayer.isEquipment;
+      incoming.isLaundry = outPlayer.isLaundry;
+      incoming.isReserve = outPlayer.isReserve;
+      template.slots[out.slotIndex] = incoming;
+      logger.info({ out: outPlayer.name, in: incoming.name }, 'Replaced player');
       break;
     }
 
@@ -349,8 +499,7 @@ export async function executeAdminCommand(
     }
 
     case 'show_template': {
-      const rendered = renderTemplate(template);
-      await sock.sendMessage(chatJid, { text: rendered });
+      await postList(sock, chatJid, renderTemplate(template), template);
       logger.info({ command: command.type, sender: senderJid }, 'Admin command executed');
       return; // No save needed
     }
@@ -409,21 +558,6 @@ export async function executeAdminCommand(
       return;
     }
 
-    case 'approve_with_override': {
-      const approvedParsed = await parseOverrideTemplate(command.rawText, template);
-      if (approvedParsed) {
-        template.slots = approvedParsed.slots;
-        template.waitingList = approvedParsed.waitingList;
-      }
-      template.firstApprovalDone = true;
-      await saveTemplate(template);
-      const overrideRendered = renderTemplate(template);
-      await sock.sendMessage(config.groupJids.players, { text: overrideRendered });
-      await sock.sendMessage(chatJid, { text: 'רשימה עודכנה, אושרה ונשלחה לקבוצה ✅' });
-      logger.info({ command: command.type, sender: senderJid }, 'Admin approved template with override');
-      return;
-    }
-
     case 'reset_list': {
       // Clear all names but preserve times and weekOf
       template.slots = new Array(24).fill(null);
@@ -445,8 +579,17 @@ export async function executeAdminCommand(
   }
 
   await saveTemplate(template);
-  const rendered = renderTemplate(template);
-  await sock.sendMessage(chatJid, { text: rendered });
+  if (!opts.silent && !NO_ANNOUNCE_COMMANDS.has(command.type)) {
+    await announcePromotions(sock, before, template);
+  }
+  if (command.type === 'set_warmup_time') {
+    // Dynamic import avoids an import cycle (scheduler -> registration -> admin).
+    const { rescheduleGameDayTimers } = await import('./scheduler.js');
+    await rescheduleGameDayTimers();
+  }
+  if (!opts.silent) {
+    await postList(sock, chatJid, renderTemplate(template), template);
+  }
   logger.info({ command: command.type, sender: senderJid }, 'Admin command executed');
 }
 
@@ -454,22 +597,26 @@ async function parseOverrideTemplate(
   rawText: string,
   currentTemplate: TemplateState,
 ): Promise<{ slots: (PlayerSlot | null)[]; waitingList: PlayerSlot[] } | null> {
-  // Build name → userId map from existing template to preserve linked userIds
-  const nameToUserId = new Map<string, string>();
-  for (const s of currentTemplate.slots) {
-    if (s && s.userId) nameToUserId.set(s.name, s.userId);
+  // Players already on the list keep their WhatsApp id and who registered them
+  const current = new Map<string, PlayerSlot>();
+  for (const p of [...currentTemplate.slots, ...currentTemplate.waitingList]) {
+    if (p) current.set(stripInvisible(p.name), p);
   }
-  for (const w of currentTemplate.waitingList) {
-    if (w.userId) nameToUserId.set(w.name, w.userId);
-  }
+  const identity = async (name: string): Promise<Pick<PlayerSlot, 'userId' | 'registeredBy'>> => {
+    const known = current.get(name);
+    let userId = known?.userId || await lookupLid(name) || '';
+    // An entry left without an id on purpose (a friend registered them) must not get the friend's id now
+    if (!known?.userId && known?.registeredBy && normalizeJid(userId) === known.registeredBy) userId = '';
+    return { userId, ...(known?.registeredBy ? { registeredBy: known.registeredBy } : {}) };
+  };
 
-  const lines = rawText.split('\n');
+  const lines = stripInvisible(rawText).split('\n');
   const slots: (PlayerSlot | null)[] = new Array(24).fill(null);
   const waitingList: PlayerSlot[] = [];
   let foundAny = false;
   let inWaitingList = false;
 
-  const JUNK_PATTERNS = ['מי שלא כותב שם מלא', 'כל אחד יכול לרשום', 'כביסה מספר'];
+  const JUNK_PATTERNS = ['מי שלא כותב שם מלא', 'כל אחד יכול לרשום', 'כביסה מספר', 'מאושר', 'מאשר'];
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -479,7 +626,7 @@ async function parseOverrideTemplate(
     if (/^\*[^*]+\*$/.test(trimmed)) continue; // Lines like *bold rule text*
 
     // Detect waiting list section
-    if (trimmed.includes('רשימת המתנה') || trimmed.includes('המתנה')) {
+    if (trimmed.includes('רשימת המתנה') || trimmed.includes('המתנה') || trimmed.includes('ממתינ')) {
       inWaitingList = true;
       continue;
     }
@@ -491,8 +638,7 @@ async function parseOverrideTemplate(
       if (inWaitingList && trimmed && !trimmed.startsWith('---')) {
         const cleanName = trimmed.replace(/\(.*?\)/g, '').replace(/\*/g, '').trim();
         if (cleanName && cleanName.split(/\s+/).length >= 2) {
-          const resolvedWaitUserId = nameToUserId.get(cleanName) || await lookupLid(cleanName) || '';
-          waitingList.push({ name: cleanName, userId: resolvedWaitUserId, isLaundry: false, isEquipment: false, isReserve: false });
+          waitingList.push({ name: cleanName, ...await identity(cleanName), isLaundry: false, isEquipment: false, isReserve: false });
           foundAny = true;
         }
       }
@@ -515,12 +661,10 @@ async function parseOverrideTemplate(
 
     const slotIndex = num - 1;
     if (slotIndex >= 0 && slotIndex < 24 && !inWaitingList) {
-      const resolvedUserId = nameToUserId.get(name) || await lookupLid(name) || '';
-      slots[slotIndex] = { name, userId: resolvedUserId, isLaundry, isEquipment, isReserve };
+      slots[slotIndex] = { name, ...await identity(name), isLaundry, isEquipment, isReserve };
       foundAny = true;
     } else if (inWaitingList) {
-      const resolvedWaitUserId2 = nameToUserId.get(name) || await lookupLid(name) || '';
-      waitingList.push({ name, userId: resolvedWaitUserId2, isLaundry: false, isEquipment: false, isReserve: false });
+      waitingList.push({ name, ...await identity(name), isLaundry: false, isEquipment: false, isReserve: false });
       foundAny = true;
     }
   }

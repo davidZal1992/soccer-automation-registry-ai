@@ -1,9 +1,10 @@
 import type { WASocket, WAMessage, WAMessageKey, WAMessageUpdate } from '@whiskeysockets/baileys';
 import { config } from '../config/env.js';
 import { getSenderJid, normalizeJid, isBotMentioned, getMessageText, isAdminCommandWindowOpen, isApprovalMessage } from '../utils/helpers.js';
-import { isAdmin, loadTemplate, loadBotControl, saveBotControl } from '../bot/state.js';
+import { isAdmin, loadAdmins, loadTemplate, loadBotControl, saveBotControl, loadPendingApprovalMessageId, savePendingApprovalMessageId, isReplacedApprovalMessage } from '../bot/state.js';
 import { executeAdminCommand, overrideTemplateFromText } from '../bot/admin.js';
-import { parseAdminCommandWithLLM } from '../bot/claude.js';
+import { parseAdminCommandWithLLM, looksLikePastedTemplate } from '../bot/claude.js';
+import { runAdminAgent, handlePendingConfirmation } from '../bot/adminAgent.js';
 import {
   collectRegistrationMessage,
   removeCollectedMessage,
@@ -11,6 +12,11 @@ import {
   clearCollectedMessages,
 } from '../bot/registration.js';
 import { logger } from '../utils/logger.js';
+import { APPROVE_EMOJI, normalizeEmoji } from '../teams/format.js';
+import { learnName } from '../bot/registry.js';
+import { loadPlayerCache } from '../teams/playerCache.js';
+import { handleTeamsReaction, isSplitWaiting } from '../teams/flow.js';
+import { teamsFlowDeps } from '../teams/deps.js';
 
 /**
  * WhatsApp message edits arrive as a new messages.upsert event (not messages.update).
@@ -39,6 +45,39 @@ function getMentionedJids(msg: WAMessage, botJid: string, botLid?: string): stri
     .filter(jid => jid !== normalizedBot && jid !== normalizedLid);
 }
 
+// WhatsApp sometimes delivers a message we can't decrypt: no content, only a CIPHERTEXT stub.
+function isUndecryptable(msg: WAMessage): boolean {
+  const content = msg.message;
+  const hasContent = !!content && Object.keys(content).some(k => k !== 'messageContextInfo' && (content as any)[k] != null);
+  return !hasContent || msg.messageStubType === 2; // 2 = CIPHERTEXT
+}
+
+const lastUndecryptableReport = new Map<string, number>();
+const UNDECRYPTABLE_REPORT_INTERVAL_MS = 15 * 60 * 1000;
+
+async function reportUndecryptable(sock: WASocket, senderJid: string, pushName: string): Promise<void> {
+  const botControl = await loadBotControl();
+  if (botControl.sleeping) return;
+  const template = await loadTemplate();
+  if (!template.registrationOpen) return;
+  const last = lastUndecryptableReport.get(senderJid) ?? 0;
+  if (Date.now() - last < UNDECRYPTABLE_REPORT_INTERVAL_MS) return;
+  lastUndecryptableReport.set(senderJid, Date.now());
+  await sock.sendMessage(config.groupJids.managers, {
+    text: `⚠️ הודעה מ-${pushName || 'שחקן'} בקבוצה לא נקראה (תקלה של וואטסאפ). אם זו הרשמה/ביטול — תעדכנו ידנית.`,
+  });
+}
+
+/** Only a hint for later — the caller must never lose a message because this failed. */
+async function learnSenderName(pushName: string | undefined, senderJid: string): Promise<void> {
+  const roster = (await loadPlayerCache()).players;
+  const knownPeople = [
+    ...await loadAdmins(),
+    ...roster.flatMap(p => (p.whatsappId ? [p.name, ...p.aliases].map(name => ({ name, userId: p.whatsappId! })) : [])),
+  ];
+  await learnName(pushName, senderJid, knownPeople);
+}
+
 export function handleMessagesUpsert(sock: WASocket) {
   const botJid = sock.user?.id || '';
   const botLid = (sock.user as unknown as Record<string, unknown>)?.lid as string | undefined;
@@ -59,6 +98,10 @@ export function handleMessagesUpsert(sock: WASocket) {
 
         const senderJid = normalizeJid(getSenderJid(msg));
 
+        if (chatJid === config.groupJids.players || chatJid === config.groupJids.managers || chatJid === config.groupJids.test) {
+          await learnSenderName((msg as any).pushName, senderJid).catch(err => logger.warn({ err }, 'learnName failed'));
+        }
+
         // Detect WhatsApp edits — come as messages.upsert with protocolMessage type 14,
         // NOT via messages.update. Handle them before the text check.
         const editInfo = getEditInfo(msg);
@@ -72,18 +115,36 @@ export function handleMessagesUpsert(sock: WASocket) {
 
         const text = getMessageText(msg).trim();
 
-        // Decrypt fallback: if message body is empty but pushName exists in Group 2
+        // No text in Group 2. Reactions, stickers, images, polls etc. are ignored — they are never a
+        // registration. Only a message WhatsApp failed to decrypt (no content at all) is flagged to the
+        // admins, since it may have been a real registration we can't read. (Registering the sender's
+        // display name here caused false registrations and empty list reposts, 2026-11-21.)
         if (!text && chatJid === config.groupJids.players) {
-          const pushName = (msg as any).pushName as string | undefined;
-          if (pushName) {
-            logger.warn({ senderJid, pushName }, 'Decrypt fallback — using pushName as registration text');
-            const botControl = await loadBotControl();
-            if (!botControl.sleeping) {
-              const template = await loadTemplate();
-              if (template.registrationOpen) {
-                const msgId = msg.key.id || '';
-                await collectRegistrationMessage(msgId, senderJid, pushName);
-              }
+          if (isUndecryptable(msg)) {
+            const pushName = ((msg as any).pushName as string | undefined) ?? '';
+            logger.warn({ senderJid, pushName }, 'Undecryptable Group 2 message');
+            await reportUndecryptable(sock, senderJid, pushName);
+          }
+          continue;
+        }
+
+        // An admin's 👍 on the 12:05 approval message approves the list.
+        const reaction = msg.message?.reactionMessage;
+        if (reaction && chatJid === config.groupJids.managers) {
+          // 👍 on the team flow's own messages
+          if (await handleTeamsReaction(teamsFlowDeps(sock), { targetId: reaction.key?.id, emoji: reaction.text, senderJid })) {
+            continue;
+          }
+          if (normalizeEmoji(reaction.text) !== APPROVE_EMOJI || !reaction.key?.id || !(await isAdmin(senderJid))) continue;
+          const pendingId = await loadPendingApprovalMessageId();
+          if (pendingId && reaction.key.id !== pendingId && (await isReplacedApprovalMessage(reaction.key.id))) {
+            await sock.sendMessage(chatJid, { text: `הרשימה עודכנה מאז — לאישור, תגובת ${APPROVE_EMOJI} על הרשימה האחרונה` });
+          } else if (pendingId && reaction.key.id === pendingId) {
+            const template = await loadTemplate();
+            if (!template.firstApprovalDone) {
+              logger.info({ senderJid, emoji: reaction.text }, 'Approved by emoji reaction');
+              await savePendingApprovalMessageId(null);
+              await executeAdminCommand(sock, msg, { type: 'approve' }, senderJid);
             }
           }
           continue;
@@ -143,11 +204,15 @@ async function handleGroup1Message(
   // Must be within command window
   if (!isAdminCommandWindowOpen()) {
     logger.info('Dropped: outside command window');
+    await sock.sendMessage(msg.key.remoteJid!, { text: 'פקודות סגורות עכשיו — נפתחות שוב במוצ״ש ב-23:00' });
     return;
   }
 
   // Strip bot mention from text to get the command
   const commandText = text.replace(/@\d+/g, '').trim();
+
+  // Reply to a pending "are you sure?" (reset / replace list)
+  if (await handlePendingConfirmation(sock, msg, commandText, senderJid)) return;
 
   // Sleep / wake commands — handled before LLM to avoid unnecessary API calls
   if (SLEEP_PATTERN.test(commandText)) {
@@ -162,23 +227,17 @@ async function handleGroup1Message(
     return;
   }
 
-  // Approval detection — simple string match, no LLM needed
+  // The weekly list is approved only by 👍 on the approval message — text never approves.
   if (isApprovalMessage(commandText)) {
-    const template = await loadTemplate();
-    if (!template.firstApprovalDone) {
-      // Check if it also has a numbered list (override + approve)
-      if (OVERRIDE_PATTERN.test(commandText)) {
-        logger.info('Approval with override detected');
-        await executeAdminCommand(sock, msg, { type: 'approve_with_override', rawText: commandText }, senderJid);
-      } else {
-        logger.info('Simple approval detected');
-        await executeAdminCommand(sock, msg, { type: 'approve' }, senderJid);
-      }
-      return;
-    } else {
-      await sock.sendMessage(msg.key.remoteJid!, { text: 'כבר אושר' });
-      return;
+    const { firstApprovalDone } = await loadTemplate();
+    let reply = `אישור הוא רק בתגובת ${APPROVE_EMOJI} על הודעת הרשימה`;
+    if (firstApprovalDone) {
+      reply = await isSplitWaiting()
+        ? `הקבוצות עוד לא נשלחו — לאישור, תגובת ${APPROVE_EMOJI} על הודעת הקבוצות`
+        : 'הרשימה כבר אושרה';
     }
+    await sock.sendMessage(msg.key.remoteJid!, { text: reply });
+    return;
   }
 
   logger.info({ commandText }, 'Parsing admin command with LLM');
@@ -186,14 +245,34 @@ async function handleGroup1Message(
   // Extract mentioned JIDs (excluding the bot itself)
   const mentionedJids = getMentionedJids(msg, botJid, botLid);
 
-  const command = await parseAdminCommandWithLLM(commandText, mentionedJids);
-  if (!command) {
-    logger.info({ commandText }, 'LLM returned null — unrecognized command');
+  // Admin / remove-admin need an @mention of the target — keep the strict parser for those.
+  if (mentionedJids.length > 0) {
+    const command = await parseAdminCommandWithLLM(commandText, mentionedJids);
+    if (command && (command.type === 'add_admin' || command.type === 'remove_admin')) {
+      logger.info({ command }, 'Executing admin command');
+      await executeAdminCommand(sock, msg, command, senderJid);
+      return;
+    }
+  }
+
+  // A pasted full list is applied directly, as on the Oracle version (no confirmation round-trip).
+  if (looksLikePastedTemplate(commandText)) {
+    logger.info('Pasted template detected — applying override');
+    await executeAdminCommand(sock, msg, { type: 'override_template', rawText: commandText }, senderJid);
     return;
   }
 
-  logger.info({ command }, 'Executing admin command');
-  await executeAdminCommand(sock, msg, command, senderJid);
+  try {
+    await runAdminAgent(sock, msg, commandText, senderJid);
+  } catch (err) {
+    logger.error({ err }, 'Admin agent failed — falling back to classic parser');
+    const command = await parseAdminCommandWithLLM(commandText, mentionedJids);
+    if (!command) {
+      await sock.sendMessage(msg.key.remoteJid!, { text: 'לא הבנתי — אפשר לנסח שוב?' });
+      return;
+    }
+    await executeAdminCommand(sock, msg, command, senderJid);
+  }
 }
 
 const SLEEP_PATTERN = /^(שינה|לישון|תלך\s*לישון|לך\s*לישון)$/;

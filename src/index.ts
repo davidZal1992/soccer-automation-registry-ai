@@ -3,7 +3,7 @@ import { setupErrorHandlers } from './utils/errors.js';
 // Setup error handlers FIRST before any other code
 setupErrorHandlers();
 
-import makeWASocket, { DisconnectReason, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
 import type { WASocket } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import { logger } from './utils/logger.js';
@@ -25,10 +25,12 @@ async function startSocket(): Promise<void> {
   }
 
   const { state, saveCreds } = await useJsonAuthState('./data/auth');
+  const { version } = await fetchLatestBaileysVersion();
+  logger.info({ version }, 'Using WhatsApp web version');
 
   const sock = makeWASocket({
-    version: [2, 3000, 1033893291],
-    browser: ['SoccerBot', 'Chrome', '145.0.0'],
+    version,
+    browser: Browsers.macOS('Chrome'),
     logger,
     auth: {
       creds: state.creds,
@@ -38,6 +40,7 @@ async function startSocket(): Promise<void> {
   });
 
   currentSock = sock;
+  logOutgoingMessages(sock);
 
   sock.ev.on('creds.update', handleCredsUpdate(saveCreds));
 
@@ -107,3 +110,20 @@ async function startSocket(): Promise<void> {
 }
 
 startSocket();
+
+// Log every message the bot sends (target chat, text, tags), so incidents can be reconstructed.
+function logOutgoingMessages(sock: WASocket): void {
+  const send = sock.sendMessage.bind(sock);
+  sock.sendMessage = (async (jid: string, content: any, options?: any) => {
+    const result = await send(jid, content, options);
+    const group = jid === config.groupJids.players ? 'players' : jid === config.groupJids.managers ? 'managers'
+      : jid === config.groupJids.test ? 'test' : jid;
+    if (content?.delete) {
+      logger.info({ group, deleted: content.delete.id }, 'Bot deleted message');
+    } else {
+      logger.info({ group, text: typeof content?.text === 'string' ? content.text.slice(0, 1500) : undefined,
+        mentions: content?.mentions, id: result?.key?.id }, 'Bot sent message');
+    }
+    return result;
+  }) as typeof sock.sendMessage;
+}

@@ -4,6 +4,9 @@ import { join } from 'path';
 import { config } from '../config/env.js';
 import { getUpcomingSaturday } from '../utils/helpers.js';
 import { lookupLid } from './registry.js';
+import { loadPlayerCache } from '../teams/playerCache.js';
+import { annotateTemplate } from '../teams/resolve.js';
+import { logger } from '../utils/logger.js';
 import type { TemplateState, AdminEntry, WeeklyState, BotControlState } from '../types.js';
 
 export interface RotationState {
@@ -54,7 +57,23 @@ export async function loadTemplate(): Promise<TemplateState> {
 }
 
 export async function saveTemplate(state: TemplateState): Promise<void> {
+  await attachPlayerIds(state);
   await saveState('template.json', state);
+}
+
+/**
+ * Give every slot its TeamsBuilder id from the local roster copy (no network). Covers every way a
+ * player enters the list — registration, admin add/replace, pasted override. Never throws: ids are
+ * an add-on and must not break saving the list.
+ */
+export async function attachPlayerIds(state: TemplateState): Promise<void> {
+  try {
+    const cache = await loadPlayerCache();
+    if (cache.players.length === 0) return;
+    annotateTemplate(state, cache.players);
+  } catch (err) {
+    logger.warn({ errMessage: (err as Error)?.message }, 'Could not attach TeamsBuilder ids');
+  }
 }
 
 // --- Admins ---
@@ -155,4 +174,27 @@ export async function resetForNewWeek(): Promise<void> {
   await saveTemplate(newTemplate);
   await saveWeekly({ userIdMap: {}, messagesCollected: [] });
   await saveBotControl({ sleeping: false });
+  await savePendingApprovalMessageId(null); // a 👍 on last week's message must not publish the new list
+}
+
+
+// Id of the latest list the bot posted to the managers group for approval (Friday burst, or a corrected list).
+// An admin reacting 👍 to that message approves it; null means nothing is waiting. Replaced ids are kept so a
+// 👍 on an outdated list can be answered instead of silently ignored.
+interface PendingApproval { id: string | null; replacedIds?: string[] }
+
+const loadPendingApproval = () => loadState<PendingApproval>('pending-approval.json', { id: null });
+
+export async function savePendingApprovalMessageId(id: string | null): Promise<void> {
+  const old = await loadPendingApproval();
+  const replacedIds = id === null ? [] : [...(old.replacedIds ?? []), ...(old.id && old.id !== id ? [old.id] : [])];
+  await saveState<PendingApproval>('pending-approval.json', { id, replacedIds });
+}
+
+export async function isReplacedApprovalMessage(id: string): Promise<boolean> {
+  return ((await loadPendingApproval()).replacedIds ?? []).includes(id);
+}
+
+export async function loadPendingApprovalMessageId(): Promise<string | null> {
+  return (await loadPendingApproval()).id;
 }
