@@ -4,7 +4,8 @@ export interface PlayerSlot {
   isLaundry: boolean;
   isEquipment: boolean;
   isReserve: boolean;
-  registeredBy?: string; // sender whose message created this entry; only they can correct it by editing
+  registeredBy?: string; // WhatsApp id of the sender who registered this entry (may differ from userId)
+  playerId?: number; // TeamsBuilder player id — set by attachPlayerIds, never typed by hand
 }
 
 export interface TemplateState {
@@ -68,5 +69,4 @@ export type AdminCommand =
   | { type: 'replace_player'; outName: string; inName: string }
   | { type: 'override_template'; rawText: string }
   | { type: 'approve' }
-  | { type: 'approve_with_override'; rawText: string }
   | { type: 'reset_list' };

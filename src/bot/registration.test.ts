@@ -32,6 +32,8 @@ vi.mock('./claude.js', () => ({
   parseRegistrationMessages: vi.fn(),
 }));
 
+let mockRoster: any[] = [];
+vi.mock('../teams/playerCache.js', () => ({ loadPlayerCache: vi.fn(async () => ({ fetchedAt: null, players: mockRoster })) }));
 vi.mock('./registry.js', () => ({
   updateRegistry: vi.fn((name: string, lid: string) => { mockRegistry[name] = lid; return Promise.resolve(); }),
   loadRegistry: vi.fn(() => Promise.resolve(mockRegistry)),
@@ -47,7 +49,6 @@ vi.mock('./admin.js', () => ({
       template.waitingList.push(player);
     }
   }),
-  removePlayerFromTemplate: vi.fn(() => ({ promoted: null })),
   promoteFromWaitingList: vi.fn(() => null),
 }));
 
@@ -87,7 +88,6 @@ import {
   processCollectedMessages,
 } from './registration.js';
 import { parseRegistrationMessages } from './claude.js';
-import { removePlayerFromTemplate } from './admin.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -419,8 +419,7 @@ describe('processCollectedMessages — 2026-11-21 fixes', () => {
 
     await processCollectedMessages(mockSock);
 
-    // removePlayerFromTemplate is mocked in this file — assert it was asked to remove the sender
-    expect(removePlayerFromTemplate).toHaveBeenCalledWith(expect.anything(), DINO);
+    expect(mockTemplate.slots.some(s => s?.userId === DINO)).toBe(false);
     expect(mockWeekly.userIdMap[DINO]).toBeUndefined();
   });
 
@@ -473,6 +472,89 @@ describe('processCollectedMessages — 2026-11-21 fixes', () => {
     vi.mocked(parseRegistrationMessages).mockResolvedValue([{ type: 'unclear', name: '', userId: 'rand@lid' }]);
     await processCollectedMessages(mockSock);
     expect(mockSock.sendMessage).not.toHaveBeenCalled();
+  });
+  it('a stale weekly name cannot cancel another player who carries that name', async () => {
+    // Sender's weekly entry says "דוד כהן", but the "דוד כהן" now on the list is a different person
+    // (the sender's own entry was removed by an admin and the other one registered later).
+    const SENDER = 'sender@lid';
+    const OTHER = 'other@lid';
+    mockTemplate.slots[0] = P('דוד כהן', OTHER);
+    mockWeekly.userIdMap[SENDER] = 'דוד כהן';
+    await collectRegistrationMessage('m1', SENDER, 'מבטל');
+    vi.mocked(parseRegistrationMessages).mockResolvedValue([{ type: 'cancel', name: '', userId: SENDER }]);
+
+    await processCollectedMessages(mockSock);
+
+    expect(mockTemplate.slots[0]).toMatchObject({ name: 'דוד כהן', userId: OTHER });
+  });
+
+  it('the name fallback still cancels an override entry (no WhatsApp id)', async () => {
+    const SENDER = 'sender@lid';
+    mockTemplate.slots[0] = P('דוד כהן', '');
+    mockWeekly.userIdMap[SENDER] = 'דוד כהן';
+    await collectRegistrationMessage('m1', SENDER, 'מבטל');
+    vi.mocked(parseRegistrationMessages).mockResolvedValue([{ type: 'cancel', name: '', userId: SENDER }]);
+
+    await processCollectedMessages(mockSock);
+
+    expect(mockTemplate.slots[0]).toBeNull();
+  });
+
+  it('a linked player registering a relative: the entry and directory do not get the sender id', async () => {
+    mockRoster = [{ id: 1, name: 'רון כהן', aliases: [], whatsappId: 'ron@lid' }];
+    try {
+      await collectRegistrationMessage('m1', 'ron@lid', 'משה כהן');
+      vi.mocked(parseRegistrationMessages).mockResolvedValue([{ type: 'register', name: 'משה כהן', userId: 'ron@lid' }]);
+      await processCollectedMessages(mockSock);
+      expect(mockTemplate.slots[0]).toMatchObject({ name: 'משה כהן', userId: '', registeredBy: 'ron@lid' });
+      expect(mockRegistry['משה כהן']).toBeUndefined();
+    } finally {
+      mockRoster = [];
+    }
+  });
+
+  describe('a player someone else added writes "מבטל"', () => {
+    const MOSHE = 'moshe@lid';
+    const cancel = async (type: 'cancel' | 'cancel_waiting' = 'cancel') => {
+      await collectRegistrationMessage('m1', MOSHE, 'מבטל');
+      vi.mocked(parseRegistrationMessages).mockResolvedValue([{ type, name: '', userId: MOSHE }]);
+      await processCollectedMessages(mockSock);
+    };
+    const adminsTold = () => vi.mocked(mockSock.sendMessage).mock.calls.some(c => c[0] === '111@g.us' && (c[1] as any).text.includes('מבטל'));
+    beforeEach(() => { mockRoster = []; });
+
+    it('linked in TeamsBuilder: recognised and removed', async () => {
+      mockRoster = [{ id: 7, name: 'משה כהן', aliases: [], whatsappId: MOSHE }];
+      mockTemplate.slots[0] = { ...P('משה כהן', ''), playerId: 7, registeredBy: 'ron@lid' };
+      await cancel();
+      expect(mockTemplate.slots[0]).toBeNull();
+      expect(adminsTold()).toBe(false);
+      mockRoster = [];
+    });
+
+    it('linked and on the waiting list: "מבטל המתנה" removes them', async () => {
+      mockRoster = [{ id: 7, name: 'משה כהן', aliases: [], whatsappId: MOSHE }];
+      mockTemplate.waitingList = [{ ...P('משה כהן', ''), playerId: 7 }];
+      await cancel('cancel_waiting');
+      expect(mockTemplate.waitingList).toEqual([]);
+      mockRoster = [];
+    });
+
+    it('unknown WhatsApp id: nobody is removed and the admins are told', async () => {
+      mockTemplate.slots[0] = P('משה כהן', '');
+      await cancel();
+      expect(mockTemplate.slots[0]?.name).toBe('משה כהן');
+      expect(adminsTold()).toBe(true);
+    });
+
+    it('a matching WhatsApp display name alone cannot cancel someone', async () => {
+      mockRegistry['משה כהן'] = MOSHE;
+      mockTemplate.slots[0] = P('משה כהן', '');
+      await cancel();
+      expect(mockTemplate.slots[0]?.name).toBe('משה כהן');
+      expect(adminsTold()).toBe(true);
+      delete mockRegistry['משה כהן'];
+    });
   });
 });
 
@@ -653,6 +735,34 @@ describe('edit deadline: the moment the bot processes the message (12:05 on Frid
     expect(names()).toEqual(['משה כהן']);
   });
 
+  it('still cancels a linked player whom an admin listed without a WhatsApp id', async () => {
+    mockRoster = [{ id: 7, name: 'משה כהן', aliases: [], whatsappId: USER_JID }];
+    mockTemplate.slots[0] = { name: 'משה כהן', userId: '', playerId: 7, isLaundry: false, isEquipment: false, isReserve: false };
+    await editCollectedMessage('a', USER_JID, 'מבטל');
+    await processCollectedMessages(mockSock);
+    mockRoster = [];
+    expect(names()).toEqual([]);
+  });
+
+  it('still cancels an admin who was listed without a WhatsApp id', async () => {
+    mockAdmins = [{ userId: USER_JID, name: 'משה כהן' }];
+    mockTemplate.slots[0] = { name: 'משה כהן', userId: '', isLaundry: false, isEquipment: false, isReserve: false };
+    await editCollectedMessage('a', USER_JID, 'מבטל');
+    await processCollectedMessages(mockSock);
+    mockAdmins = [];
+    expect(names()).toEqual([]);
+  });
+
+  it('does not keep the old player id when the name is corrected', async () => {
+    await collectRegistrationMessage('a', USER_JID, 'משה כהו');
+    await processCollectedMessages(mockSock, { skipGroup2: true });
+    mockTemplate.slots[0]!.playerId = 7;
+    await editCollectedMessage('a', USER_JID, 'משה כהן');
+    await processCollectedMessages(mockSock);
+    expect(mockTemplate.slots[0]!.name).toBe('משה כהן');
+    expect(mockTemplate.slots[0]!.playerId).toBeUndefined();
+  });
+
   it('still corrects the name of a registered player after processing', async () => {
     await collectRegistrationMessage('a', USER_JID, 'משה כהו');
     await processCollectedMessages(mockSock, { skipGroup2: true });
@@ -666,6 +776,6 @@ describe('edit deadline: the moment the bot processes the message (12:05 on Frid
     await processCollectedMessages(mockSock, { skipGroup2: true });
     await editCollectedMessage('a', USER_JID, 'מבטל');
     await processCollectedMessages(mockSock);
-    expect(vi.mocked(removePlayerFromTemplate)).toHaveBeenCalledWith(expect.anything(), USER_JID);
+    expect(names()).toEqual([]);
   });
 });

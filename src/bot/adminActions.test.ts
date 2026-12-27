@@ -66,4 +66,11 @@ describe('admin actions (2026-11-21 fixes)', () => {
     await executeAdminCommand(sock, msg, { type: 'override_template', rawText: raw }, 'admin@lid');
     expect(mainGroupSends()).toHaveLength(0);
   });
+
+  it('a pasted list with invisible characters keeps clean names and their WhatsApp ids', async () => {
+    const wj = String.fromCharCode(0x2060);
+    await executeAdminCommand(sock, msg, { type: 'override_template', rawText: `1. ${wj}עדן ארזי\n2. ${wj}מוטי בן ארי` }, 'admin@lid');
+    expect(mockTemplate.slots[0]).toMatchObject({ name: 'עדן ארזי', userId: 'eden@lid' });
+    expect(mockTemplate.slots[1]).toMatchObject({ name: 'מוטי בן ארי', userId: 'moti@lid' });
+  });
 });

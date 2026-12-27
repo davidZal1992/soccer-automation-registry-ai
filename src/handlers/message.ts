@@ -1,7 +1,7 @@
 import type { WASocket, WAMessage, WAMessageKey, WAMessageUpdate } from '@whiskeysockets/baileys';
 import { config } from '../config/env.js';
 import { getSenderJid, normalizeJid, isBotMentioned, getMessageText, isAdminCommandWindowOpen, isApprovalMessage } from '../utils/helpers.js';
-import { isAdmin, loadTemplate, loadBotControl, saveBotControl, loadPendingApprovalMessageId, savePendingApprovalMessageId } from '../bot/state.js';
+import { isAdmin, loadAdmins, loadTemplate, loadBotControl, saveBotControl, loadPendingApprovalMessageId, savePendingApprovalMessageId, isReplacedApprovalMessage } from '../bot/state.js';
 import { executeAdminCommand, overrideTemplateFromText } from '../bot/admin.js';
 import { parseAdminCommandWithLLM, looksLikePastedTemplate } from '../bot/claude.js';
 import { runAdminAgent, handlePendingConfirmation } from '../bot/adminAgent.js';
@@ -12,7 +12,11 @@ import {
   clearCollectedMessages,
 } from '../bot/registration.js';
 import { logger } from '../utils/logger.js';
+import { APPROVE_EMOJI, normalizeEmoji } from '../teams/format.js';
 import { learnName } from '../bot/registry.js';
+import { loadPlayerCache } from '../teams/playerCache.js';
+import { handleTeamsReaction, isSplitWaiting } from '../teams/flow.js';
+import { teamsFlowDeps } from '../teams/deps.js';
 
 function getMentionedJids(msg: WAMessage, botJid: string, botLid?: string): string[] {
   const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
@@ -46,6 +50,16 @@ async function reportUndecryptable(sock: WASocket, senderJid: string, pushName: 
   });
 }
 
+/** Only a hint for later — the caller must never lose a message because this failed. */
+async function learnSenderName(pushName: string | undefined, senderJid: string): Promise<void> {
+  const roster = (await loadPlayerCache()).players;
+  const knownPeople = [
+    ...await loadAdmins(),
+    ...roster.flatMap(p => (p.whatsappId ? [p.name, ...p.aliases].map(name => ({ name, userId: p.whatsappId! })) : [])),
+  ];
+  await learnName(pushName, senderJid, knownPeople);
+}
+
 export function handleMessagesUpsert(sock: WASocket) {
   const botJid = sock.user?.id || '';
   const botLid = (sock.user as unknown as Record<string, unknown>)?.lid as string | undefined;
@@ -67,7 +81,7 @@ export function handleMessagesUpsert(sock: WASocket) {
         const senderJid = normalizeJid(getSenderJid(msg));
 
         if (chatJid === config.groupJids.players || chatJid === config.groupJids.managers || chatJid === config.groupJids.test) {
-          await learnName((msg as any).pushName, senderJid).catch(err => logger.warn({ err }, 'learnName failed'));
+          await learnSenderName((msg as any).pushName, senderJid).catch(err => logger.warn({ err }, 'learnName failed'));
         }
 
         // Edits: Baileys reports them (plain and encrypted) on messages.update — see handleMessagesUpdate.
@@ -94,11 +108,18 @@ export function handleMessagesUpsert(sock: WASocket) {
           continue;
         }
 
-        // Emoji approval: an admin reacting to the 12:05 approval message approves the list.
+        // An admin's 👍 on the 12:05 approval message approves the list.
         const reaction = msg.message?.reactionMessage;
         if (reaction && chatJid === config.groupJids.managers) {
+          // 👍 on the team flow's own messages
+          if (await handleTeamsReaction(teamsFlowDeps(sock), { targetId: reaction.key?.id, emoji: reaction.text, senderJid })) {
+            continue;
+          }
+          if (normalizeEmoji(reaction.text) !== APPROVE_EMOJI || !reaction.key?.id || !(await isAdmin(senderJid))) continue;
           const pendingId = await loadPendingApprovalMessageId();
-          if (reaction.text && pendingId && reaction.key?.id === pendingId && (await isAdmin(senderJid))) {
+          if (pendingId && reaction.key.id !== pendingId && (await isReplacedApprovalMessage(reaction.key.id))) {
+            await sock.sendMessage(chatJid, { text: `הרשימה עודכנה מאז — לאישור, תגובת ${APPROVE_EMOJI} על הרשימה האחרונה` });
+          } else if (pendingId && reaction.key.id === pendingId) {
             const template = await loadTemplate();
             if (!template.firstApprovalDone) {
               logger.info({ senderJid, emoji: reaction.text }, 'Approved by emoji reaction');
@@ -186,23 +207,17 @@ async function handleGroup1Message(
     return;
   }
 
-  // Approval detection — simple string match, no LLM needed
+  // The weekly list is approved only by 👍 on the approval message — text never approves.
   if (isApprovalMessage(commandText)) {
-    const template = await loadTemplate();
-    if (!template.firstApprovalDone) {
-      // Check if it also has a numbered list (override + approve)
-      if (OVERRIDE_PATTERN.test(commandText)) {
-        logger.info('Approval with override detected');
-        await executeAdminCommand(sock, msg, { type: 'approve_with_override', rawText: commandText }, senderJid);
-      } else {
-        logger.info('Simple approval detected');
-        await executeAdminCommand(sock, msg, { type: 'approve' }, senderJid);
-      }
-      return;
-    } else {
-      await sock.sendMessage(msg.key.remoteJid!, { text: 'כבר אושר' });
-      return;
+    const { firstApprovalDone } = await loadTemplate();
+    let reply = `אישור הוא רק בתגובת ${APPROVE_EMOJI} על הודעת הרשימה`;
+    if (firstApprovalDone) {
+      reply = await isSplitWaiting()
+        ? `הקבוצות עוד לא נשלחו — לאישור, תגובת ${APPROVE_EMOJI} על הודעת הקבוצות`
+        : 'הרשימה כבר אושרה';
     }
+    await sock.sendMessage(msg.key.remoteJid!, { text: reply });
+    return;
   }
 
   logger.info({ commandText }, 'Parsing admin command with LLM');
