@@ -806,7 +806,7 @@ async function run(): Promise<void> {
   check('דני לוי removed', !weekly.messagesCollected.some(m => m.msgId === 'disk-msg-2'));
 
   sub('Edit disk-msg-3 (אבי שמש fixes typo)');
-  await editCollectedMessage('disk-msg-3', 'אברהם שמש');
+  await editCollectedMessage('disk-msg-3', '100000000202@lid', 'אברהם שמש');
   weekly = await loadWeekly();
   const editedDisk = weekly.messagesCollected.find(m => m.msgId === 'disk-msg-3');
   check('Message text updated', editedDisk?.text === 'אברהם שמש');

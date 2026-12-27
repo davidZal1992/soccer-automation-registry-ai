@@ -11,11 +11,15 @@ import { config } from './config/env.js';
 import { useJsonAuthState } from './auth/authState.js';
 import { handleCredsUpdate } from './handlers/credentials.js';
 import { handleMessagesUpsert, handleMessagesDelete, handleMessagesUpdate } from './handlers/message.js';
+import { FileCacheStore } from './auth/fileCacheStore.js';
 import { setupScheduler } from './bot/scheduler.js';
 import { bulkUpdateFromParticipants } from './bot/registry.js';
 
 let currentSock: WASocket | null = null;
 let schedulerSetup = false;
+
+// Players schedule their registration days ahead. Kept on disk so a reconnect or restart doesn't lose them.
+const scheduledMessageCache = new FileCacheStore('./data/scheduled-messages.json', 30 * 24 * 60 * 60 * 1000);
 
 async function startSocket(): Promise<void> {
   // Close previous socket if it exists to prevent conflict errors
@@ -37,6 +41,7 @@ async function startSocket(): Promise<void> {
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
     generateHighQualityLinkPreview: true,
+    scheduledMessageCache,
   });
 
   currentSock = sock;
@@ -104,7 +109,7 @@ async function startSocket(): Promise<void> {
 
   sock.ev.on('messages.upsert', handleMessagesUpsert(sock));
   sock.ev.on('messages.delete', handleMessagesDelete());
-  sock.ev.on('messages.update', handleMessagesUpdate());
+  sock.ev.on('messages.update', handleMessagesUpdate(sock));
 
   logger.info('Starting WhatsApp bot...');
 }
